@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Fix: a certification declaration is rejected unless the `digestAlgorithms` of its CMS envelope are SHA-256 only. They were not checked
 * Fix: a DAC with a path length constraint is rejected
 * Fix: a DAC, PAI or PAA with a critical extended key usage extension is no longer rejected
+* New: the Vendor ID and the Product ID of a DAC, PAI or PAA are also read from the Common Name (`Mvid:FFF1 Mpid:00B1`), when the certificate has no Matter attribute for either
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
