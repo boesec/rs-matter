@@ -442,6 +442,9 @@ pub struct CertificationElements {
     pub authorized_paa_list: [[u8; KEY_IDENTIFIER_LEN]; MAX_AUTHORIZED_PAA_LIST],
     /// Number of entries in `authorized_paa_list`.
     pub authorized_paa_list_count: usize,
+    /// Whether the authorized PAA list is present. A list that is present but
+    /// empty authorizes no PAA, while an absent one authorizes every PAA.
+    pub authorized_paa_list_present: bool,
 }
 
 impl Default for CertificationElements {
@@ -462,6 +465,7 @@ impl Default for CertificationElements {
             dac_origin_vid_pid_present: false,
             authorized_paa_list: [[0u8; KEY_IDENTIFIER_LEN]; MAX_AUTHORIZED_PAA_LIST],
             authorized_paa_list_count: 0,
+            authorized_paa_list_present: false,
         }
     }
 }
@@ -489,7 +493,7 @@ impl CertificationElements {
         let certificate_id = Self::parse_certificate_id(&structure)?;
         let (dac_origin_vendor_id, dac_origin_product_id, dac_origin_vid_pid_present) =
             Self::parse_dac_origin(&structure)?;
-        let (authorized_paa_list, authorized_paa_list_count) =
+        let (authorized_paa_list, authorized_paa_list_count, authorized_paa_list_present) =
             Self::parse_authorized_paa_list(&structure)?;
 
         Ok(Self {
@@ -510,6 +514,7 @@ impl CertificationElements {
             dac_origin_vid_pid_present,
             authorized_paa_list,
             authorized_paa_list_count,
+            authorized_paa_list_present,
         })
     }
 
@@ -574,16 +579,24 @@ impl CertificationElements {
     }
 
     /// Parse optional authorized PAA list from TLV structure.
-    /// Returns (authorized_paa_list array, count of valid entries).
+    /// Returns (authorized_paa_list array, count of valid entries, is_present).
     fn parse_authorized_paa_list(
         structure: &TLVSequence,
-    ) -> Result<([[u8; KEY_IDENTIFIER_LEN]; MAX_AUTHORIZED_PAA_LIST], usize), CertError> {
+    ) -> Result<
+        (
+            [[u8; KEY_IDENTIFIER_LEN]; MAX_AUTHORIZED_PAA_LIST],
+            usize,
+            bool,
+        ),
+        CertError,
+    > {
         let paa_elem = structure.find_ctx(CD_TAG_AUTHORIZED_PAA_LIST)?;
 
         let mut authorized_paa_list = [[0u8; KEY_IDENTIFIER_LEN]; MAX_AUTHORIZED_PAA_LIST];
         let mut paa_count = 0usize;
+        let present = !paa_elem.is_empty();
 
-        if !paa_elem.is_empty() {
+        if present {
             let paa_seq = paa_elem.array()?;
             for paa_entry in paa_seq.iter() {
                 let paa_entry: TLVElement<'_> = paa_entry?;
@@ -599,7 +612,7 @@ impl CertificationElements {
             }
         }
 
-        Ok((authorized_paa_list, paa_count))
+        Ok((authorized_paa_list, paa_count, present))
     }
 
     /// Verify a CMS-signed Certification Declaration.
@@ -679,6 +692,7 @@ impl CertificationElements {
     ///    - DAC PID must be in CD `product_id_array`
     ///    - If PAI has PID, it must be in CD `product_id_array`
     /// 7. If `authorized_paa_list` is present, PAA's SKID must be in the list.
+    ///    A list that is present but empty authorizes no PAA.
     ///
     /// Note: `security_level`, `security_information`, and `version_number` are
     /// explicitly ignored per the specification.
@@ -736,7 +750,7 @@ impl CertificationElements {
         }
 
         // Rule 7: Authorized PAA list check
-        if self.authorized_paa_list_count > 0 {
+        if self.authorized_paa_list_present {
             let found = self.authorized_paa_list[..self.authorized_paa_list_count]
                 .contains(&device_info.paa_skid);
             if !found {
@@ -1124,6 +1138,65 @@ mod tests {
             cd.validate(&device_info).map_err(|e| e.code()),
             Err(CertErrorCode::InvalidFormat)
         );
+    }
+
+    // A CD whose authorized_paa_list is present, but has no entries
+    // From connectedhomeip/credentials/development/commissioner_dut/struct_cd_authorized_paa_list_count0/cd.der
+    const EMPTY_PAA_LIST_CMS: &[u8] = &[
+        0x30, 0x81, 0xec, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+        0x81, 0xde, 0x30, 0x81, 0xdb, 0x02, 0x01, 0x03, 0x31, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60,
+        0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x30, 0x48, 0x06, 0x09, 0x2a, 0x86, 0x48,
+        0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x3b, 0x04, 0x39, 0x15, 0x24, 0x00, 0x01, 0x25,
+        0x01, 0xf1, 0xff, 0x36, 0x02, 0x05, 0x00, 0x80, 0x18, 0x25, 0x03, 0x34, 0x12, 0x2c, 0x04,
+        0x13, 0x5a, 0x49, 0x47, 0x32, 0x30, 0x31, 0x34, 0x31, 0x5a, 0x42, 0x33, 0x33, 0x30, 0x30,
+        0x30, 0x31, 0x2d, 0x32, 0x34, 0x24, 0x05, 0x00, 0x24, 0x06, 0x00, 0x25, 0x07, 0x76, 0x98,
+        0x24, 0x08, 0x00, 0x36, 0x0b, 0x18, 0x18, 0x31, 0x7d, 0x30, 0x7b, 0x02, 0x01, 0x03, 0x80,
+        0x14, 0x62, 0xfa, 0x82, 0x33, 0x59, 0xac, 0xfa, 0xa9, 0x96, 0x3e, 0x1c, 0xfa, 0x14, 0x0a,
+        0xdd, 0xf5, 0x04, 0xf3, 0x71, 0x60, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
+        0x03, 0x04, 0x02, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
+        0x02, 0x04, 0x47, 0x30, 0x45, 0x02, 0x20, 0x3e, 0x95, 0xe0, 0xd9, 0xd4, 0x32, 0x4d, 0x9f,
+        0xdb, 0xb3, 0x8d, 0x68, 0x80, 0x28, 0x58, 0x88, 0x82, 0x84, 0x27, 0x75, 0x9c, 0x03, 0xb8,
+        0x76, 0x3b, 0xda, 0x4e, 0x43, 0x95, 0x3f, 0xd2, 0x90, 0x02, 0x21, 0x00, 0xe0, 0x30, 0x48,
+        0x4f, 0x70, 0xe8, 0xf9, 0x37, 0x17, 0x5c, 0x28, 0xd1, 0xce, 0x57, 0x5b, 0xd6, 0x12, 0x25,
+        0x1a, 0x4b, 0x1d, 0x83, 0xa0, 0x36, 0x5a, 0x23, 0x74, 0xc6, 0x13, 0x93, 0x34, 0x87,
+    ];
+
+    #[test]
+    fn test_validate_cd_empty_authorized_paa_list() {
+        let crypto = test_only_crypto();
+        let mut cd = unwrap!(CertificationElements::verify(
+            &crypto,
+            EMPTY_PAA_LIST_CMS,
+            true
+        ));
+        let device_info = DeviceInfoForAttestation {
+            vendor_id: 0xFFF1,
+            product_id: 0x8000,
+            dac_vendor_id: 0xFFF1,
+            dac_product_id: 0x8000,
+            pai_vendor_id: 0xFFF1,
+            pai_product_id: 0,
+            paa_skid: [0x5a; KEY_IDENTIFIER_LEN],
+        };
+
+        // Present, but empty: no PAA is authorized
+        assert_eq!(
+            cd.validate(&device_info).map_err(|e| e.code()),
+            Err(CertErrorCode::PaaNotAuthorized)
+        );
+
+        // Present, with another PAA only, and then with the one of the device
+        cd.authorized_paa_list_count = 1;
+        assert_eq!(
+            cd.validate(&device_info).map_err(|e| e.code()),
+            Err(CertErrorCode::PaaNotAuthorized)
+        );
+        cd.authorized_paa_list[0] = device_info.paa_skid;
+        unwrap!(cd.validate(&device_info));
+
+        // Absent: every PAA is authorized
+        let cd = unwrap!(CertificationElements::decode(TEST_CMS_CD_CONTENT_01));
+        unwrap!(cd.validate(&device_info));
     }
 
     // ---- CertificationType tests ----
