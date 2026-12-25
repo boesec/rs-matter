@@ -2782,7 +2782,10 @@ impl<const N: usize> Packet<N> {
 
         write!(f, "{meta}")?;
 
-        if meta.is_tlv() {
+        // The payload can contain secrets, see `utils::payload`
+        if !cfg!(feature = "log-tlv-payload") {
+            write!(f, "; Payload: {}B", buf.len())?;
+        } else if meta.is_tlv() {
             write!(
                 f,
                 "; TLV:\n----------------\n{}\n----------------\n",
@@ -2805,7 +2808,10 @@ impl<const N: usize> Packet<N> {
 
         defmt::write!(f, "{}", meta);
 
-        if meta.is_tlv() {
+        // The payload can contain secrets, see `utils::payload`
+        if !cfg!(feature = "log-tlv-payload") {
+            defmt::write!(f, "; Payload: {}B", buf.len());
+        } else if meta.is_tlv() {
             defmt::write!(
                 f,
                 "; TLV:\n----------------\n{}\n----------------\n",

@@ -21,6 +21,7 @@ use crate::crypto::{self, Aead, Crypto};
 use crate::error::{Error, ErrorCode};
 use crate::fmt::Bytes;
 use crate::plain_hdr;
+use crate::utils::payload::Payload;
 use crate::utils::storage::{ParseBuf, WriteBuf};
 
 use super::network::Address;
@@ -282,7 +283,11 @@ impl ProtoHdr {
             self.ack_msg_ctr = parsebuf.le_u32()?;
         }
         trace!("[decode] {}", self);
-        trace!("[rx payload]: {}", Bytes(parsebuf.as_slice()));
+        trace!(
+            "[rx payload]: {}B ({})",
+            parsebuf.as_slice().len(),
+            Payload(Bytes(parsebuf.as_slice()))
+        );
         Ok(())
     }
 

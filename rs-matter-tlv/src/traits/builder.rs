@@ -216,6 +216,7 @@
 use core::marker::PhantomData;
 
 use crate::error::TlvError;
+use crate::utils::payload::Payload;
 use crate::utils::sync::MaybeSend;
 use crate::{TLVTag, TLVWrite};
 
@@ -387,7 +388,7 @@ where
         T: core::fmt::Debug,
     {
         #[cfg(feature = "log")]
-        log::debug!("{:?}::TLV -> {:?} +", self, tlv);
+        log::debug!("{:?}::TLV -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&self.tag, self.parent.writer())?;
 
@@ -399,7 +400,7 @@ where
     where
         T: core::fmt::Debug + defmt::Format,
     {
-        defmt::debug!("{:?}::TLV[] -> {:?} +", self, tlv);
+        defmt::debug!("{:?}::TLV[] -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&self.tag, self.parent.writer())?;
 
@@ -485,7 +486,7 @@ where
         T: core::fmt::Debug,
     {
         #[cfg(feature = "log")]
-        log::debug!("{:?}::TLV[] -> {:?} +", self, tlv);
+        log::debug!("{:?}::TLV[] -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&TLVTag::Anonymous, self.parent.writer())?;
 
@@ -497,7 +498,7 @@ where
     where
         T: core::fmt::Debug + defmt::Format,
     {
-        defmt::debug!("{:?}::TLV[] -> {:?} +", self, tlv);
+        defmt::debug!("{:?}::TLV[] -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&TLVTag::Anonymous, self.parent.writer())?;
 
@@ -577,9 +578,9 @@ where
     /// Write the Utf8 string type into the writer.
     pub fn set(mut self, tlv: Utf8Str<'_>) -> Result<P, TlvError> {
         #[cfg(feature = "defmt")]
-        defmt::debug!("{:?}::Utf8 -> {:?} +", self, tlv);
+        defmt::debug!("{:?}::Utf8 -> {:?} +", self, Payload(&tlv));
         #[cfg(feature = "log")]
-        ::log::debug!("{:?}::Utf8 -> {:?} +", self, tlv);
+        ::log::debug!("{:?}::Utf8 -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&self.tag, self.parent.writer())?;
 
@@ -650,9 +651,9 @@ where
     /// Push a new Utf8 string into the array.
     pub fn push(mut self, tlv: Utf8Str<'_>) -> Result<Self, TlvError> {
         #[cfg(feature = "defmt")]
-        defmt::debug!("{:?}::Utf8[] -> {:?} +", self, tlv);
+        defmt::debug!("{:?}::Utf8[] -> {:?} +", self, Payload(&tlv));
         #[cfg(feature = "log")]
-        ::log::debug!("{:?}::Utf8[] -> {:?} +", self, tlv);
+        ::log::debug!("{:?}::Utf8[] -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&TLVTag::Anonymous, self.parent.writer())?;
 
@@ -731,9 +732,9 @@ where
     /// Write the TLV type into the writer.
     pub fn set(mut self, tlv: Octets<'_>) -> Result<P, TlvError> {
         #[cfg(feature = "defmt")]
-        defmt::debug!("{:?}::Octets -> {:?} +", self, tlv);
+        defmt::debug!("{:?}::Octets -> {:?} +", self, Payload(&tlv));
         #[cfg(feature = "log")]
-        ::log::debug!("{:?}::Octets -> {:?} +", self, tlv);
+        ::log::debug!("{:?}::Octets -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&self.tag, self.parent.writer())?;
 
@@ -804,9 +805,9 @@ where
     /// Push a new octet string into the array.
     pub fn push(mut self, tlv: Octets<'_>) -> Result<Self, TlvError> {
         #[cfg(feature = "defmt")]
-        defmt::debug!("{:?}::Octets[] -> {:?} +", self, tlv);
+        defmt::debug!("{:?}::Octets[] -> {:?} +", self, Payload(&tlv));
         #[cfg(feature = "log")]
-        ::log::debug!("{:?}::Octets[] -> {:?} +", self, tlv);
+        ::log::debug!("{:?}::Octets[] -> {:?} +", self, Payload(&tlv));
 
         tlv.to_tlv(&TLVTag::Anonymous, self.parent.writer())?;
 

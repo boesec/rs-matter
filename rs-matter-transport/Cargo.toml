@@ -79,8 +79,8 @@ large-buffers-4096 = ["rs-matter-dm-core/large-buffers-4096"]
 case-resumption = []
 # Never initiate a new CASE session. Keeps no state for the CASE setups in progress.
 case-responder-only = []
-# Enable `debug`-level logging of TLV payloads.
-log-tlv-payload = []
+# Enable `debug`-level logging of TLV payloads, which can contain secrets such as keys and credentials.
+log-tlv-payload = ["rs-matter-utils/log-tlv-payload"]
 # Promote MRP-diagnostic logs from `debug` to `warn`.
 log-mrp = []
 defmt = ["dep:defmt", "rs-matter-utils/defmt", "rs-matter-tlv/defmt", "rs-matter-crypto/defmt", "rs-matter-pairing/defmt", "rs-matter-im-core/defmt", "rs-matter-dm-core/defmt", "rs-matter-node-core/defmt"]

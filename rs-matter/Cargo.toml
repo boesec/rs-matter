@@ -262,7 +262,9 @@ defmt = ["dep:defmt", "rs-matter-utils/defmt", "rs-matter-tlv/defmt", "rs-matter
 # Enable support for `log` logging (for embedded and OS targets).
 log = ["dep:log", "rs-matter-utils/log", "rs-matter-tlv/log", "rs-matter-crypto/log", "rs-matter-cert/log", "rs-matter-pairing/log", "rs-matter-im-core/log", "rs-matter-dm-core/log", "rs-matter-dm-clusters/log", "rs-matter-node-core/log", "rs-matter-transport/log", "rs-matter-node/log", "rs-matter-sc/log", "rs-matter-bdx/log", "rs-matter-im/log", "rs-matter-dm/log", "rs-matter-respond/log", "rs-matter-onboard/log", "rs-matter-stack/log"]
 # Enable `debug`-level logging of TLV payloads.
-# This is very verbose and should only be used for debugging.
+# This is very verbose and should only be used for debugging. The payloads can contain secrets,
+# such as the IPK of a fabric, group keys and Wi-Fi credentials. Without this feature, they are
+# not logged at any level.
 log-tlv-payload = ["rs-matter-transport/log-tlv-payload"]
 # Promote MRP-diagnostic logs from `debug` to `warn` so they are visible under a typical `info`-level filter.
 log-mrp = ["rs-matter-transport/log-mrp"]

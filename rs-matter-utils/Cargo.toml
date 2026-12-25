@@ -34,6 +34,8 @@ bluer = ["std", "dep:bluer"]
 # Conversion from the errors of zbus, and the zbus proxies for a range of Linux D-Bus services
 # used by `rs-matter` (off by default due to slow compilation).
 zbus = ["std", "dep:zbus", "dep:serde"]
+# Log payloads, which can contain secrets such as keys and credentials, rather than `<hidden>`.
+log-tlv-payload = []
 defmt = ["dep:defmt", "heapless/defmt", "embassy-time/defmt"]
 log = ["dep:log", "embassy-time/log"]
 

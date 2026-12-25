@@ -43,6 +43,7 @@ pub mod io;
 pub mod ipv6;
 pub mod iter;
 pub mod maybe;
+pub mod payload;
 pub mod storage;
 pub mod sync;
 pub mod timers;

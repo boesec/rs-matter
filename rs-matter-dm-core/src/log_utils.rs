@@ -20,7 +20,11 @@
 //! Depending on the enabled features, these functions log with `log`, with `defmt`, or not at all.
 //! They exist so that the generated code does not need a logging macro for each of its
 //! thousands of call sites, as each one takes time to type-check.
+//!
+//! The data of commands and attribute writes, and the fields written by the TLV builders, can be
+//! secret, so these functions log them as a [`Payload`].
 
+use crate::utils::payload::Payload;
 use crate::{AttrDetails, CmdDetails};
 
 /// A value that can be logged.
@@ -65,7 +69,7 @@ impl<T: ?Sized> Loggable for T {}
 
 /// Log the writing of a field by a TLV builder.
 pub fn log_field<B: Loggable, V: Loggable>(builder: &B, name: &str, value: &V) {
-    debug!("{:?}::{} -> {:?} +", builder, name, value);
+    debug!("{:?}::{} -> {:?} +", builder, name, Payload(value));
 }
 
 /// Log the start of an attribute read or a command that builds its reply.
@@ -75,7 +79,7 @@ pub fn log_build_start<I: Loggable>(id: &I) {
 
 /// Log the start of a command with data that builds its reply.
 pub fn log_data_build_start<I: Loggable, D: Loggable>(id: &I, data: &D) {
-    debug!("{:?}({:?}) -> (build) +", id, data);
+    debug!("{:?}({:?}) -> (build) +", id, Payload(data));
 }
 
 /// Log the end of an attribute read or a command that built its reply.
@@ -90,7 +94,7 @@ pub fn log_result<I: Loggable, R: Loggable>(id: &I, result: &R) {
 
 /// Log the result of an attribute write or a command with data.
 pub fn log_data_result<I: Loggable, D: Loggable, R: Loggable>(id: &I, data: &D, result: &R) {
-    debug!("{:?}({:?}) -> {:?}", id, data, result);
+    debug!("{:?}({:?}) -> {:?}", id, Payload(data), result);
 }
 
 /// Log an attribute that the cluster does not have.

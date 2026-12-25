@@ -20,6 +20,7 @@ use core::fmt;
 use crate::crypto::{self, Crypto};
 use crate::error::Error;
 use crate::fmt::Bytes;
+use crate::utils::payload::Payload;
 use crate::utils::storage::{ParseBuf, WriteBuf};
 
 use super::plain_hdr::PlainHdr;
@@ -88,7 +89,11 @@ impl PacketHdr {
         self.plain.encode(&mut write_buf)?;
         let plain_hdr_bytes = write_buf.as_slice();
 
-        trace!("Unencrypted packet: {}", Bytes(wb.as_slice()));
+        trace!(
+            "Unencrypted packet: {}B ({})",
+            wb.as_slice().len(),
+            Payload(Bytes(wb.as_slice()))
+        );
         let ctr = self.plain.ctr;
         if let Some(enc_key) = enc_key {
             proto_hdr::encrypt_in_place(
