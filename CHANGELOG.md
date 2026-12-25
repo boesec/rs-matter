@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Fix: the data of commands and attribute writes, the fields that the TLV builders write, the decrypted payloads and the persisted values are no longer logged, at any level. They can contain secrets, such as the IPK in `AddNOC`, the epoch keys in `KeySetWrite` and Wi-Fi credentials. The logs have their lengths instead, and the `log-tlv-payload` feature brings them back
 * Fix: a certification declaration whose `authorized_paa_list` is present but empty authorizes no PAA, rather than every PAA. `CertificationElements` has a new field, `authorized_paa_list_present`
 * Fix: a certification declaration is rejected unless the `digestAlgorithms` of its CMS envelope are SHA-256 only. They were not checked
+* Fix: a DAC with a path length constraint is rejected
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
