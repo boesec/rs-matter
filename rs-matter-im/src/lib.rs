@@ -62,6 +62,7 @@ use crate::transport::MAX_TX_UDP_PAYLOAD_SIZE;
 use crate::utils::epoch::UtcTime;
 use crate::utils::futures::{select, select3, Coalesce, Either};
 use crate::utils::init::{init, Init};
+use crate::utils::payload::Payload;
 use crate::utils::storage::pooled::ByteBuffers;
 use crate::utils::storage::WriteBuf;
 use crate::utils::sync::blocking::CellMutex;
@@ -747,7 +748,7 @@ where
             };
 
             let req = WriteReq::new(TLVElement::new(&rx));
-            debug!("IM: Write request: {:?}", req);
+            debug!("IM: Write request: {}B ({:?})", rx.len(), Payload(&req));
 
             let timed = req.timed_request()?;
 
@@ -788,7 +789,7 @@ where
         };
 
         let req = InvReq::new(TLVElement::new(&rx));
-        debug!("IM: Invoke request: {:?}", req);
+        debug!("IM: Invoke request: {}B ({:?})", rx.len(), Payload(&req));
 
         let timed = req.timed_request()?;
 

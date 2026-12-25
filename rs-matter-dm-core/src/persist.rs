@@ -642,6 +642,8 @@ mod fileio {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
 
+    use crate::utils::payload::Payload;
+
     use super::{KvBlobStore, PersistError, PersistErrorCode};
 
     extern crate std;
@@ -699,7 +701,7 @@ mod fileio {
 
                     let data = &buf[..offset];
 
-                    debug!("Key {}: loaded {}B ({:?})", key, data.len(), data);
+                    debug!("Key {}: loaded {}B ({:?})", key, data.len(), Payload(data));
 
                     Ok(Some(data.len()))
                 }
@@ -717,7 +719,7 @@ mod fileio {
 
             file.write_all(data)?;
 
-            debug!("Key {}: stored {}B ({:?})", key, data.len(), data);
+            debug!("Key {}: stored {}B ({:?})", key, data.len(), Payload(data));
 
             Ok(())
         }
