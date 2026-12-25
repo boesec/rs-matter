@@ -42,6 +42,9 @@ const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.
 /// OID 2.5.29.15 — Key Usage
 const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 
+/// OID 2.5.29.37 — Extended Key Usage
+const OID_EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
+
 /// Matter uses the P-256 uncompressed public key length
 /// (0x04 || X || Y = 65 bytes)
 const P256_PUBLIC_KEY_LEN: usize = PKC_CANON_PUBLIC_KEY_LEN;
