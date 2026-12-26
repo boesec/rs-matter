@@ -34,8 +34,8 @@ use crate::utils::timers::{Duration, Instant, Timer};
 use crate::{Transport, TransportHost, TxPayloadState};
 
 use super::mrp::ReliableMessage;
-use super::network;
 use super::network::mdns::MAX_RESOLVE_CANDIDATES;
+use super::network::{self, Address};
 use super::packet::PacketHdr;
 use super::plain_hdr::PlainHdr;
 use super::proto_hdr::ProtoHdr;
@@ -742,15 +742,29 @@ impl TxMessage<'_> {
     /// Complete and send a TX message by providing:
     /// - The payload size that was filled-in by user code in the payload buffer returned by `TxMessage::payload`
     /// - The TX message meta-data
-    pub fn complete<M>(
+    pub fn complete<M>(self, payload_start: usize, payload_end: usize, meta: M) -> Result<(), Error>
+    where
+        M: Into<MessageMeta>,
+    {
+        self.complete_also_to(payload_start, payload_end, meta, None)
+    }
+
+    /// As [`Self::complete`], and send the message to `also_to` as well, if it
+    /// is a retransmission on an unsecured session over UDP (see
+    /// [`Exchange::set_fallback_peer`]).
+    fn complete_also_to<M>(
         mut self,
         payload_start: usize,
         payload_end: usize,
         meta: M,
+        also_to: Option<Address>,
     ) -> Result<(), Error>
     where
         M: Into<MessageMeta>,
     {
+        #[cfg(feature = "case-responder-only")]
+        let _ = also_to;
+
         if payload_start > payload_end || payload_end > self.max_payload_len {
             Err(ErrorCode::Invalid)?;
         }
@@ -783,6 +797,18 @@ impl TxMessage<'_> {
                 numbered,
             };
             self.packet.tx_info.retransmission = retransmission;
+            #[cfg(not(feature = "case-responder-only"))]
+            {
+                // Only the peer of an unsecured session is told by the message
+                // itself, whatever address it arrives at (see `Session::is_for_rx`)
+                self.packet.also_to = also_to.filter(|also_to| {
+                    retransmission
+                        && *session.get_session_mode() == SessionMode::PlainText
+                        && peer.is_udp()
+                        && also_to.is_udp()
+                        && !session.is_peer(also_to)
+                });
+            }
             self.packet.clear_on_drop(false);
 
             Ok(())
@@ -828,6 +854,19 @@ impl SenderTx<'_, '_> {
         payload_end: usize,
         meta: MessageMeta,
     ) -> Result<(), Error> {
+        #[cfg(not(feature = "case-responder-only"))]
+        {
+            let also_to = self.sender.fallback_peer();
+
+            self.message
+                .complete_also_to(payload_start, payload_end, meta, also_to)?;
+
+            if self.sender.initial {
+                self.sender.first_tx = Some(Instant::now());
+            }
+        }
+
+        #[cfg(feature = "case-responder-only")]
         self.message.complete(payload_start, payload_end, meta)?;
 
         self.sender.initial = false;
@@ -841,6 +880,9 @@ pub struct Sender<'a> {
     exchange: &'a Exchange<'a>,
     initial: bool,
     complete: bool,
+    /// When the message was first handed to the transport
+    #[cfg(not(feature = "case-responder-only"))]
+    first_tx: Option<Instant>,
 }
 
 impl<'a> Sender<'a> {
@@ -851,6 +893,20 @@ impl<'a> Sender<'a> {
             exchange,
             initial: true,
             complete: false,
+            #[cfg(not(feature = "case-responder-only"))]
+            first_tx: None,
+        })
+    }
+
+    /// The fallback address of the exchange, once the message has gone without
+    /// an acknowledgement for [`FALLBACK_PEER_AFTER_MS`] (see
+    /// [`Exchange::set_fallback_peer`]).
+    #[cfg(not(feature = "case-responder-only"))]
+    fn fallback_peer(&self) -> Option<Address> {
+        let first_tx = self.first_tx?;
+
+        self.exchange.fallback_peer.filter(|_| {
+            Instant::now() >= first_tx.saturating_add(Duration::from_millis(FALLBACK_PEER_AFTER_MS))
         })
     }
 
@@ -1079,6 +1135,17 @@ impl<'a> OwnedSender<'a> {
     }
 }
 
+/// How long the first message of an exchange goes without an acknowledgement
+/// before its retransmissions are sent to the fallback address as well (see
+/// [`Exchange::set_fallback_peer`]).
+///
+/// With the default retry interval of a peer that is idle (500 ms), that is from
+/// the second retransmission on, 1.1 to 1.4 seconds after the message was first
+/// sent. A peer which is reachable at the first address has then missed the
+/// message twice, or its acknowledgement was lost twice.
+#[cfg(not(feature = "case-responder-only"))]
+pub const FALLBACK_PEER_AFTER_MS: u64 = 1000;
+
 /// An exchange within a Matter stack, representing a session and an exchange within that session.
 ///
 /// This is the main API for sending and receiving messages within the Matter stack.
@@ -1087,6 +1154,9 @@ pub struct Exchange<'a> {
     id: ExchangeId,
     transport: &'a Transport,
     rx: Option<RxMessage<'a>>,
+    /// See [`Exchange::set_fallback_peer`]
+    #[cfg(not(feature = "case-responder-only"))]
+    fallback_peer: Option<Address>,
 }
 
 impl<'a> Exchange<'a> {
@@ -1095,7 +1165,33 @@ impl<'a> Exchange<'a> {
             id,
             transport,
             rx: None,
+            #[cfg(not(feature = "case-responder-only"))]
+            fallback_peer: None,
         }
+    }
+
+    /// Name another address of the peer, for an exchange which was opened with
+    /// [`Exchange::initiate_plaintext`] and has not received anything yet.
+    ///
+    /// When the first message of the exchange has gone without an acknowledgement
+    /// for [`FALLBACK_PEER_AFTER_MS`], each further retransmission of it is sent
+    /// to `peer` as well. It is the same message, so a peer which receives it at
+    /// both addresses takes it as the retransmission it is, and there is still
+    /// only one exchange and one session on either side. If the peer answers from
+    /// `peer`, the session follows it there, as it does whenever a peer changes
+    /// its address.
+    ///
+    /// This is for a peer which announces several addresses, as nothing tells
+    /// which of them it is reachable at: with it, an address that stays silent
+    /// holds up the next one only for a moment, rather than for all
+    /// retransmissions.
+    ///
+    /// Only over UDP, and only on an unsecured session, where the message itself
+    /// tells the peer which session it belongs to. Otherwise, and once a message
+    /// was received on the exchange, `peer` is not used.
+    #[cfg(not(feature = "case-responder-only"))]
+    pub fn set_fallback_peer(&mut self, peer: Address) {
+        self.fallback_peer = Some(peer);
     }
 
     /// Get the Id of the exchange
@@ -1350,6 +1446,12 @@ impl<'a> Exchange<'a> {
             let rx = self.id.recv(self.transport).await?;
 
             self.rx = Some(rx);
+
+            // The peer is reached where the session is now
+            #[cfg(not(feature = "case-responder-only"))]
+            {
+                self.fallback_peer = None;
+            }
         }
 
         self.rx()
@@ -1752,6 +1854,118 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Invalid);
+    }
+
+    /// Take the message which waits to be sent, as the transport does, and
+    /// return the other address it would be sent to as well.
+    #[cfg(not(feature = "case-responder-only"))]
+    fn take_tx(transport: &Transport) -> Option<Address> {
+        let mut tx = block_on(transport.get_if_tx(|packet| !packet.buf.is_empty()));
+
+        if let TxPayloadState::NotEncoded {
+            session_id,
+            exchange_index,
+            numbered: false,
+        } = tx.tx_info.payload_state
+        {
+            transport.with_sessions(|sessions| {
+                sessions
+                    .get_for_tx(session_id)
+                    .unwrap()
+                    .assign_msg_ctr(exchange_index, &mut tx.header)
+            });
+        }
+
+        tx.buf.clear();
+        tx.also_to.take()
+    }
+
+    /// Queue a (re)transmission of a message on `exchange` which names `also_to`,
+    /// and return the other address it would be sent to as well.
+    #[cfg(not(feature = "case-responder-only"))]
+    fn transmit(
+        transport: &Transport,
+        exchange: &Exchange<'_>,
+        also_to: Address,
+    ) -> Option<Address> {
+        block_on(exchange.id.init_send(transport))
+            .unwrap()
+            .complete_also_to(0, 1, sc::OpCode::CASESigma1, Some(also_to))
+            .unwrap();
+
+        take_tx(transport)
+    }
+
+    #[cfg(not(feature = "case-responder-only"))]
+    #[test]
+    fn fallback_peer_gets_retransmissions_on_an_unsecured_udp_session_only() {
+        let transport = Transport::new(None);
+        let crypto = test_only_crypto();
+        let peer = Address::Udp(core::net::SocketAddr::from(([192, 0, 2, 1], 5540)));
+        let other = Address::Udp(core::net::SocketAddr::from(([192, 0, 2, 2], 5540)));
+        let tcp_peer = Address::Tcp(core::net::SocketAddr::from(([192, 0, 2, 1], 5540)));
+        let tcp_other = Address::Tcp(core::net::SocketAddr::from(([192, 0, 2, 2], 5540)));
+
+        let exchange = block_on(Exchange::initiate_plaintext(&transport, &crypto, peer)).unwrap();
+
+        // Not the first transmission
+        assert_eq!(transmit(&transport, &exchange, other), None);
+        // Its retransmissions
+        assert_eq!(transmit(&transport, &exchange, other), Some(other));
+        assert_eq!(transmit(&transport, &exchange, other), Some(other));
+        // Neither to the address it goes to anyway, nor over another transport
+        assert_eq!(transmit(&transport, &exchange, peer), None);
+        assert_eq!(transmit(&transport, &exchange, tcp_other), None);
+
+        // A secure session is only known at the address it was established at
+        transport.with_sessions(|sessions| {
+            sessions
+                .get(exchange.id.session_id())
+                .unwrap()
+                .set_session_mode(SessionMode::Pase { fab_idx: 0 });
+        });
+        assert_eq!(transmit(&transport, &exchange, other), None);
+        drop(exchange);
+
+        let exchange =
+            block_on(Exchange::initiate_plaintext(&transport, &crypto, tcp_peer)).unwrap();
+
+        assert_eq!(transmit(&transport, &exchange, other), None);
+        assert_eq!(transmit(&transport, &exchange, other), None);
+    }
+
+    #[cfg(not(feature = "case-responder-only"))]
+    #[test]
+    fn sender_names_the_fallback_peer_once_the_message_went_unacknowledged_for_a_while() {
+        let transport = Transport::new(None);
+        let crypto = test_only_crypto();
+        let peer = Address::Udp(core::net::SocketAddr::from(([192, 0, 2, 1], 5540)));
+        let other = Address::Udp(core::net::SocketAddr::from(([192, 0, 2, 2], 5540)));
+
+        let mut exchange =
+            block_on(Exchange::initiate_plaintext(&transport, &crypto, peer)).unwrap();
+
+        // An exchange without a fallback address never names one
+        let mut sender = exchange.sender().unwrap();
+        sender.first_tx = Some(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(
+            FALLBACK_PEER_AFTER_MS + 50,
+        ));
+        assert_eq!(sender.fallback_peer(), None);
+
+        exchange.set_fallback_peer(other);
+
+        let mut sender = exchange.sender().unwrap();
+        // The message was not sent yet
+        assert_eq!(sender.fallback_peer(), None);
+
+        sender.first_tx = Some(Instant::now());
+        assert_eq!(sender.fallback_peer(), None);
+
+        std::thread::sleep(std::time::Duration::from_millis(
+            FALLBACK_PEER_AFTER_MS + 50,
+        ));
+        assert_eq!(sender.fallback_peer(), Some(other));
     }
 
     #[test]

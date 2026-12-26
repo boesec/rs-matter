@@ -1434,6 +1434,7 @@ impl Transport {
 
             packet.peer = peer;
             packet.tx_info.retransmission = retransmission;
+            packet.also_to = None;
             packet.tx_info.payload_state = TxPayloadState::NotEncoded {
                 session_id: session.id,
                 exchange_index,
@@ -1461,6 +1462,7 @@ impl Transport {
             packet.header.proto.adjust_reliability(false, &packet.peer);
 
             packet.tx_info.retransmission = false;
+            packet.also_to = None;
             packet.tx_info.payload_state = TxPayloadState::NotEncoded {
                 session_id: 0,
                 exchange_index: None,
@@ -1811,6 +1813,19 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
             }
 
             Self::netw_send(&mut *send, tx.peer, &tx.buf[tx.payload_start..], false).await?;
+
+            // The same bytes to the peer's other address (see
+            // `Exchange::set_fallback_peer`)
+            #[cfg(not(feature = "case-responder-only"))]
+            if let Some(also_to) = tx.also_to.take() {
+                mrp_log!(
+                    "\n<<SND {}\n      => Re-sending to {} as well",
+                    Packet::<0>::display(&tx.peer, &tx.header),
+                    also_to
+                );
+
+                Self::netw_send(&mut *send, also_to, &tx.buf[tx.payload_start..], false).await?;
+            }
 
             drop(send);
 
@@ -2681,6 +2696,13 @@ impl Default for TxInfo {
     }
 }
 
+/// Another address to send a packet to. Without the CASE initiator nothing
+/// asks for one, so it takes no room there.
+#[cfg(not(feature = "case-responder-only"))]
+pub(crate) type AlsoTo = Option<Address>;
+#[cfg(feature = "case-responder-only")]
+pub(crate) type AlsoTo = Option<core::convert::Infallible>;
+
 // The internal representation of a packet in the transport layer.
 // There are only two such packets - RX and TX.
 //
@@ -2691,6 +2713,9 @@ pub(crate) struct Packet<const N: usize> {
     pub(crate) buf: PacketBuffer<N>,
     pub(crate) payload_start: usize,
     pub(crate) tx_info: TxInfo,
+    /// For a packet to send: another address of the peer which it is sent to as
+    /// well (see `Exchange::set_fallback_peer`)
+    pub(crate) also_to: AlsoTo,
     /// For a received packet which can still be dropped as if the network had lost it:
     /// the counter state of its session from before it (see `Session::unreceive`)
     pub(crate) rx_undo: Option<RxCtrState>,
@@ -2705,6 +2730,7 @@ impl<const N: usize> Packet<N> {
             buf: PacketBuffer::new(),
             payload_start: 0,
             tx_info: TxInfo::new(),
+            also_to: None,
             rx_undo: None,
         }
     }
@@ -2716,6 +2742,7 @@ impl<const N: usize> Packet<N> {
             buf <- PacketBuffer::init(),
             payload_start: 0,
             tx_info: TxInfo::new(),
+            also_to: None,
             rx_undo: None,
         })
     }

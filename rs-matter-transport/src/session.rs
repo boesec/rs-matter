@@ -329,7 +329,7 @@ impl Session {
         &self.mode
     }
 
-    #[cfg(feature = "groups")]
+    #[cfg(any(test, feature = "groups"))]
     pub(crate) fn set_session_mode(&mut self, mode: SessionMode) {
         self.mode = mode;
     }
