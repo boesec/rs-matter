@@ -43,11 +43,25 @@ use crate::{AttrId, ClusterId, EndptId, EventId, EventNumber, NodeId, SubscribeR
 /// According to the Matter spec, at least 3 subscriptions per fabric should be supported.
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = MAX_FABRICS * 3;
 
-/// The maximum number of changed-attribute entries tracked simultaneously.
+/// The maximum number of changed-attribute entries tracked simultaneously:
+/// 16 by default, or what a `max-changed-attrs-*` feature selects.
 ///
 /// When the table is full, entries are coalesced ("promoted") to coarser-grained
-/// wildcards so that new changes can always be recorded.
-pub const MAX_CHANGED_ATTRS: usize = 16;
+/// wildcards so that new changes can always be recorded. A wildcard makes the
+/// subscriptions report attributes which did not change, up to all of them.
+/// The table has to hold the attributes which change while the slowest
+/// subscriber takes two of its reports; an entry takes 24 bytes.
+pub const MAX_CHANGED_ATTRS: usize = if cfg!(feature = "max-changed-attrs-256") {
+    256
+} else if cfg!(feature = "max-changed-attrs-128") {
+    128
+} else if cfg!(feature = "max-changed-attrs-64") {
+    64
+} else if cfg!(feature = "max-changed-attrs-32") {
+    32
+} else {
+    16
+};
 
 /// How long before the max interval runs out a non-ICD subscription's report,
 /// held back by the subscriber's min interval floor, goes out: time for waiting
@@ -1586,8 +1600,14 @@ impl ChangedAttrs {
         self.next_change_id = self.next_change_id.wrapping_add(1).max(1);
         new.change_id = change_id;
 
-        // If an existing entry already covers `new`, just refresh its change ID.
-        if let Some(existing) = self.entries.iter_mut().find(|x| x.covers(&new)) {
+        // If an entry of the same path exists, just refresh its change ID.
+        //
+        // An entry of a coarser path which covers `new` is left alone as long as
+        // there is room for `new`: refreshing it would make every subscription
+        // report everything it covers once more, and with changes coming in all
+        // the time a wildcard would never leave the table. With its own change ID
+        // it is purged once all subscriptions have reported on it.
+        if let Some(existing) = self.entries.iter_mut().find(|x| x.same_path(&new)) {
             existing.change_id = change_id;
             return change_id;
         }
@@ -1662,9 +1682,21 @@ impl ChangedAttrs {
     fn promote_and_insert(&mut self, new: ChangedAttr) {
         loop {
             // If an existing (possibly just-promoted) entry already covers `new`,
-            // refresh its change ID and we're done.
-            if let Some(existing) = self.entries.iter_mut().find(|x| x.covers(&new)) {
-                existing.change_id = new.change_id;
+            // refresh its change ID and we're done. With the newest change ID it
+            // stands for all entries it covers, so those give their slots back.
+            if let Some(index) = self.entries.iter().position(|x| x.covers(&new)) {
+                self.entries[index].change_id = new.change_id;
+                let covering = self.entries[index].clone();
+
+                let mut i = 0;
+                while i < self.entries.len() {
+                    if !self.entries[i].same_path(&covering) && covering.covers(&self.entries[i]) {
+                        self.entries.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+
                 return;
             }
 
@@ -1822,6 +1854,11 @@ impl ChangedAttr {
         (self.is_endpoint_wildcard() || self.endpoint == endpoint)
             && (self.is_cluster_wildcard() || self.cluster == cluster)
             && (self.is_attr_wildcard() || self.attr == attr)
+    }
+
+    /// Whether `other` is of the same path as `self`.
+    fn same_path(&self, other: &ChangedAttr) -> bool {
+        self.endpoint == other.endpoint && self.cluster == other.cluster && self.attr == other.attr
     }
 
     /// Whether `other` is semantically covered by `self` (i.e. `self` is as
@@ -2304,18 +2341,46 @@ mod tests {
     }
 
     #[test]
-    fn changed_attrs_record_wildcard_is_refreshed_when_already_covered() {
+    fn changed_attrs_covered_change_gets_its_own_entry_while_there_is_room() {
         let mut attrs = ChangedAttrs::new();
         // Endpoint-wide wildcard covers any cluster on that endpoint.
-        attrs.record_wildcard(Some(1), None);
-        let before_len = attrs.entries.len();
+        let wildcard_id = attrs.record_wildcard(Some(1), None);
 
         // A cluster-wide wildcard for the same endpoint is already covered
-        // by the endpoint-wide one - it must not grow the table and must
-        // refresh the existing entry's change id.
+        // by the endpoint-wide one. It gets an entry of its own, and the
+        // endpoint-wide one keeps its change id: who has seen it does not
+        // have to report the whole endpoint again.
         let id = attrs.record_wildcard(Some(1), Some(2));
-        assert_eq!(attrs.entries.len(), before_len);
+        assert_eq!(attrs.entries.len(), 2);
         assert_eq!(attrs.watermark(), id);
+        assert!(attrs.contains_since(1, 2, 7, wildcard_id));
+        assert!(!attrs.contains_since(1, 3, 7, wildcard_id));
+        assert!(attrs.contains_since(1, 3, 7, wildcard_id - 1));
+
+        // The same path again refreshes its entry
+        let id = attrs.record_wildcard(Some(1), Some(2));
+        assert_eq!(attrs.entries.len(), 2);
+        assert!(attrs.contains_since(1, 2, 7, id - 1));
+    }
+
+    /// A wildcard leaves the table when all have seen it, although single
+    /// changes it covers keep coming in.
+    #[test]
+    fn changed_attrs_wildcard_is_purged_while_covered_changes_come_in() {
+        let mut attrs = ChangedAttrs::new();
+        let wildcard_id = attrs.record_wildcard(None, None);
+
+        let first = attrs.record(1, 2, 3);
+        let second = attrs.record(4, 5, 6);
+
+        // Everybody has reported on the wildcard, and on the first change
+        attrs.purge_up_to(first);
+
+        assert_eq!(attrs.entries.len(), 1);
+        assert!(!attrs.contains_since(7, 8, 9, 0));
+        assert!(!attrs.contains_since(1, 2, 3, 0));
+        assert!(attrs.contains_since(4, 5, 6, wildcard_id));
+        assert_eq!(attrs.watermark(), second);
     }
 
     #[test]
@@ -2401,6 +2466,11 @@ mod tests {
 
     #[test]
     fn promotion_prefers_largest_level_1_group() {
+        // The entries of this test fill the table of the default size
+        if MAX_CHANGED_ATTRS != 16 {
+            return;
+        }
+
         // 10 entries on (1, 1, *) and 5 singletons on (1, k, 0) for k=2..=6
         // (= 15 entries total). One extra record fills the table, then an
         // overflowing record forces exactly ONE level-1 promotion which must
@@ -2462,6 +2532,11 @@ mod tests {
 
     #[test]
     fn promotion_is_minimal_only_one_group_collapsed_per_overflow() {
+        // The entries of this test fill the table of the default size
+        if MAX_CHANGED_ATTRS != 16 {
+            return;
+        }
+
         // Two big level-1 groups of equal size. A single overflow must collapse
         // only ONE of them, not both (minimal promotion).
         let mut attrs = ChangedAttrs::new();
@@ -2512,6 +2587,11 @@ mod tests {
 
     #[test]
     fn promotion_falls_back_to_level_2_when_no_level_1_group() {
+        // The entries of this test fill the table of the default size
+        if MAX_CHANGED_ATTRS != 16 {
+            return;
+        }
+
         // All (endpoint, cluster) pairs are unique (level-1 groups are all
         // singletons) but endpoints repeat, so level-2 groups are non-trivial.
         let mut attrs = ChangedAttrs::new();
@@ -2610,8 +2690,9 @@ mod tests {
     #[test]
     fn promotion_with_existing_wildcard_refreshes_instead_of_promoting_again() {
         // Build a state where (1, 1, *) wildcard already exists via a forced
-        // promotion. Recording another (1, 1, k) must refresh that wildcard's
-        // change_id without producing any new entry.
+        // promotion. Recording another (1, 1, k) gets an entry of its own while
+        // there is room, and must refresh that wildcard's change_id without
+        // promoting anything when there is none.
         let mut attrs = ChangedAttrs::new();
         for attr in 0..MAX_CHANGED_ATTRS as u32 {
             attrs.record(1, 1, attr);
@@ -2621,17 +2702,35 @@ mod tests {
         // Now the table has 2 entries: (1, 1, *) and (2, 2, 2).
         assert_eq!(attrs.entries.len(), 2);
         let wm_after_promo = attrs.watermark();
+        let wildcard_id = |attrs: &ChangedAttrs| {
+            attrs
+                .entries
+                .iter()
+                .find(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard())
+                .unwrap()
+                .change_id
+        };
+        let promoted_id = wildcard_id(&attrs);
 
         let new_id = attrs.record(1, 1, 42);
-        // No new entry: still 2 entries. Wildcard's change_id advanced.
-        assert_eq!(attrs.entries.len(), 2);
+        // A new entry. The wildcard's change_id stays.
+        assert_eq!(attrs.entries.len(), 3);
         assert_eq!(new_id, wm_after_promo + 1);
-        let wild = attrs
-            .entries
-            .iter()
-            .find(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard())
-            .unwrap();
-        assert_eq!(wild.change_id, new_id);
+        assert_eq!(wildcard_id(&attrs), promoted_id);
+
+        // Fill the table with entries the wildcard covers
+        for attr in 100..100 + MAX_CHANGED_ATTRS as u32 - 3 {
+            attrs.record(1, 1, attr);
+        }
+        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
+        assert_eq!(wildcard_id(&attrs), promoted_id);
+
+        // One more: the wildcard's change_id advances, and it stands for the
+        // entries it covers
+        let new_id = attrs.record(1, 1, 43);
+        assert_eq!(attrs.entries.len(), 2);
+        assert_eq!(wildcard_id(&attrs), new_id);
+        assert!(attrs.contains_since(2, 2, 2, 0));
     }
 
     #[test]
@@ -2671,7 +2770,11 @@ mod tests {
 
         for attr in 100..200u32 {
             attrs.record(1, 1, attr);
-            assert_eq!(attrs.entries.len(), 2);
+            assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
+            assert!(attrs.contains_since(1, 1, attr, 0));
+            assert!(attrs.contains_since(2, 2, 2, 0));
+            // Nothing is promoted beyond the cluster
+            assert!(!attrs.contains_since(1, 2, 0, 0));
         }
     }
 
@@ -4832,6 +4935,62 @@ mod tests {
         priming.set_keep();
         drop(priming);
         subs.state.lock(|state| assert!(state.priming.is_empty()));
+    }
+
+    /// A subscription which has reported a whole endpoint does not report it
+    /// again because one of its attributes changes afterwards.
+    #[test]
+    fn single_change_after_an_endpoint_wide_one_is_reported_alone() {
+        let subs: Subscriptions<2> = Subscriptions::new();
+        let subs_bufs: SubscriptionsBuffers<2> = SubscriptionsBuffers::new();
+        let now = Instant::now();
+        add_sub(&subs, &subs_bufs, now, 1, 100, 1, 60).set_keep();
+        add_sub(&subs, &subs_bufs, now, 1, 101, 1, 60).set_keep();
+
+        subs.notify_endpoint_changed(1);
+
+        let later = now + Duration::from_secs(2);
+        let mut first = subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .unwrap();
+        let first_node = first.subscription().ids().peer_node_id;
+        assert!(first.should_report_attr(1, 9, 9));
+        first.set_keep();
+        drop(first);
+
+        // A single attribute of the endpoint changes before the other
+        // subscription has reported
+        subs.notify_attr_changed(1, 2, 3);
+
+        let mut second = subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .unwrap();
+        assert_ne!(second.subscription().ids().peer_node_id, first_node);
+        assert!(second.should_report_attr(1, 9, 9));
+        assert!(second.should_report_attr(1, 2, 3));
+        second.set_keep();
+        drop(second);
+
+        subs.purge_reported_changes();
+
+        let mut first = subs
+            .report(
+                later + Duration::from_secs(2),
+                0,
+                KeepAlive::Default,
+                false,
+                &subs_bufs,
+            )
+            .unwrap();
+        assert_eq!(first.subscription().ids().peer_node_id, first_node);
+        assert!(first.should_report_attr(1, 2, 3));
+        assert!(!first.should_report_attr(1, 9, 9));
+        first.set_keep();
+        drop(first);
+
+        subs.purge_reported_changes();
+        subs.state
+            .lock(|state| assert!(state.changed_attrs.entries.is_empty()));
     }
 
     #[test]
