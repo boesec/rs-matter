@@ -141,7 +141,7 @@ impl BuiltinMdns {
         load_services(node, &mut self.services_cur)?;
         self.services_new.clear();
 
-        // Its waiters are the branches of the `select4` below, so they share one waker.
+        // Its waiters are the branches of the `select` below, so they share one waker.
         let send = IfMutex::new((send, &mut self.services_new));
 
         let responder = node.transport().mdns_responder();
@@ -181,9 +181,14 @@ impl BuiltinMdns {
             &crypto,
         ));
 
-        select4(&mut broadcast, &mut respond, &mut resolve, &mut browse)
-            .coalesce()
-            .await
+        let mut repeat = pin!(repeat_resolve(&send, ipv4_interface, ipv6_interface, node));
+
+        select(
+            select4(&mut broadcast, &mut respond, &mut resolve, &mut browse).coalesce(),
+            &mut repeat,
+        )
+        .coalesce()
+        .await
     }
 
     /// MdnsLocalService `Transport::resolve` requests: pick up a pending resolve request
@@ -230,6 +235,8 @@ impl BuiltinMdns {
                     debug!("Sent mDNS resolve query {} to {}", name, addr);
                 }
             }
+
+            node.transport().mdns_resolve_queried(&service);
         }
     }
 
@@ -637,7 +644,7 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
         R: NetworkReceive,
         C: Crypto,
     {
-        // Its waiters are the branches of the `select4` below, so they share one waker.
+        // Its waiters are the branches of the `select` below, so they share one waker.
         let send = IfMutex::new((send, &mut services.new));
 
         let responders: [_; N] = core::array::from_fn(|index| {
@@ -680,9 +687,30 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
             crypto,
         ));
 
-        select4(&mut broadcast, &mut respond, &mut resolve, &mut browse)
-            .coalesce()
-            .await
+        let mut repeat = pin!(async {
+            let (result, _) = select_array(core::array::from_fn::<_, N, _>(|index| {
+                let (send, node) = (&send, nodes[index]);
+
+                async move {
+                    match node {
+                        Some(node) => {
+                            repeat_resolve(send, ipv4_interface, ipv6_interface, node).await
+                        }
+                        None => pending().await,
+                    }
+                }
+            }))
+            .await;
+
+            result
+        });
+
+        select(
+            select4(&mut broadcast, &mut respond, &mut resolve, &mut browse).coalesce(),
+            &mut repeat,
+        )
+        .coalesce()
+        .await
     }
 
     /// Serve the resolve requests of all nodes, as [`BuiltinMdns`] does.
@@ -738,6 +766,8 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
                     debug!("Sent mDNS resolve query {} to {}", name, addr);
                 }
             }
+
+            node.transport().mdns_resolve_queried(&service);
         }
     }
 
@@ -1266,6 +1296,51 @@ where
     Ok(())
 }
 
+/// Repeat the queries for the resolves of `node` which are not answered, as one
+/// of them or its answer may have been lost.
+///
+/// Runs next to the first queries, rather than in their loop, so that these do
+/// not wait for it. There is no random delay: the first query had one, and the
+/// repeats keep that distance to the queries of other hosts.
+async fn repeat_resolve<S, T>(
+    send: &IfMutex<(S, T)>,
+    ipv4_interface: Option<Ipv4Addr>,
+    ipv6_interface: Option<u32>,
+    node: &dyn TransportHost,
+) -> Result<(), Error>
+where
+    S: NetworkSend,
+{
+    loop {
+        node.transport().wait_mdns_resolve_repeat().await;
+
+        let mut send_guard = send.lock().await;
+        let send = &mut send_guard.0;
+
+        let tx_buf = node.transport().tx_buffer();
+        let mut tx_buf = tx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
+        let buf = &mut *tx_buf;
+
+        // Only taken now, as the resolve may have been answered in the meantime
+        let Some(service) = node.transport().take_mdns_resolve_repeat() else {
+            continue;
+        };
+
+        let mut label = String::<33>::new();
+        let name = NameSlice::new(service.query_name_labels(&mut label));
+
+        let len = build_resolve_query(&name, buf)?;
+
+        for addr in broadcast_addrs(ipv4_interface, ipv6_interface) {
+            if let Err(e) = send.send_to(&buf[..len], Address::Udp(addr)).await {
+                warn!("Failed to repeat mDNS query to {}: {}", addr, e);
+            } else {
+                debug!("Repeated mDNS resolve query {} to {}", name, addr);
+            }
+        }
+    }
+}
+
 /// The mDNS multicast send targets for the configured interfaces.
 fn broadcast_addrs(
     ipv4_interface: Option<Ipv4Addr>,
@@ -1314,7 +1389,7 @@ mod tests {
 
     use crate::basic_info::BasicInfoConfig;
     use crate::crypto::test_only_crypto;
-    use crate::error::Error;
+    use crate::error::{Error, ErrorCode};
     use crate::fabric::Fabrics;
     use crate::network::mdns::MDNS_PORT;
     use crate::network::{
@@ -1325,10 +1400,10 @@ mod tests {
     use crate::utils::futures::{block_on, select, select3, Either, Either3};
     use crate::utils::sync::blocking::Mutex;
     use crate::utils::sync::Notification;
-    use crate::utils::timers::{with_timeout, Duration, Timer};
+    use crate::utils::timers::{with_timeout, Duration, Instant, Timer};
     use crate::{Transport, TransportHost};
 
-    use super::{parse_into_answer, Host, SharedBuiltinMdns};
+    use super::{parse_into_answer, BuiltinMdns, Host, SharedBuiltinMdns};
 
     const HOST_IPV4: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
 
@@ -1406,7 +1481,18 @@ mod tests {
     struct Loopback {
         queue: Mutex<VecDeque<Vec<u8>>>,
         sent: Mutex<Vec<Vec<u8>>>,
+        /// The queries sent, with their time
+        queries: Mutex<Vec<(Instant, Vec<u8>)>>,
+        /// The next packet to lose, if any
+        lose: Mutex<Option<Lose>>,
         available: Notification,
+    }
+
+    /// A packet that the network loses
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lose {
+        Query,
+        Answer,
     }
 
     impl Loopback {
@@ -1414,14 +1500,50 @@ mod tests {
             Self {
                 queue: Mutex::new(VecDeque::new()),
                 sent: Mutex::new(Vec::new()),
+                queries: Mutex::new(Vec::new()),
+                lose: Mutex::new(None),
                 available: Notification::new(),
             }
+        }
+
+        /// The time of each query sent so far for the service with instance id `id`
+        fn queries(&self, id: u64) -> Vec<Instant> {
+            let label = std::format!("{id:016X}");
+
+            self.queries.lock(|queries| {
+                queries
+                    .iter()
+                    .filter(|(_, packet)| {
+                        packet
+                            .windows(label.len())
+                            .any(|part| part.eq_ignore_ascii_case(label.as_bytes()))
+                    })
+                    .map(|(at, _)| *at)
+                    .collect()
+            })
         }
     }
 
     impl NetworkSend for &Loopback {
         async fn send_to(&mut self, data: &[u8], _addr: Address) -> Result<(), Error> {
             self.sent.lock(|sent| sent.push(data.to_vec()));
+
+            let kind = if is_query(data) {
+                self.queries
+                    .lock(|queries| queries.push((Instant::now(), data.to_vec())));
+
+                Lose::Query
+            } else {
+                Lose::Answer
+            };
+
+            if self
+                .lose
+                .lock(|lose| lose.take_if(|lose| *lose == kind).is_some())
+            {
+                return Ok(());
+            }
+
             self.queue.lock(|queue| queue.push_back(data.to_vec()));
             self.available.notify();
 
@@ -1638,6 +1760,192 @@ mod tests {
                 Either::Second(()) => (),
             }
         });
+    }
+
+    /// Run `test` with two nodes on one responder, once these are announced: the
+    /// announcements would answer a resolve as well
+    fn with_two_nodes(test: impl AsyncFnOnce(&Loopback, &[TestNode; 2])) {
+        let nodes = [TestNode::new(1, 5540), TestNode::new(2, 5541)];
+        let net = Loopback::new();
+        let mdns = SharedBuiltinMdns::<2>::new();
+
+        let host = Host {
+            hostname: "TESTHOST",
+            ip: HOST_IPV4,
+            ipv6: &[],
+        };
+
+        block_on(async {
+            let run_1 = pin!(mdns.run(
+                &net,
+                &net,
+                &host,
+                Some(HOST_IPV4),
+                None,
+                &nodes[0],
+                test_only_crypto(),
+            ));
+            let run_2 = pin!(mdns.run(
+                &net,
+                &net,
+                &host,
+                Some(HOST_IPV4),
+                None,
+                &nodes[1],
+                test_only_crypto(),
+            ));
+
+            let test = pin!(async {
+                wait_announced(&net, &[5540, 5541]).await;
+                test(&net, &nodes).await;
+            });
+
+            match select3(run_1, run_2, test).await {
+                Either3::First(result) | Either3::Second(result) => {
+                    panic!("A responder quit: {result:?}")
+                }
+                Either3::Third(()) => (),
+            }
+        });
+    }
+
+    /// A resolve whose first query is lost asks again, and only once more, as
+    /// that query is answered.
+    #[test]
+    fn a_lost_query_is_repeated() {
+        with_two_nodes(async |net, nodes| assert_repeats(net, Lose::Query, nodes).await);
+    }
+
+    /// The same when the query arrives and its answer is lost.
+    #[test]
+    fn a_query_is_repeated_after_a_lost_answer() {
+        with_two_nodes(async |net, nodes| assert_repeats(net, Lose::Answer, nodes).await);
+    }
+
+    /// The responder for a single node repeats a lost query as well.
+    #[test]
+    fn the_responder_of_one_node_repeats_a_lost_query() {
+        // It resolves itself
+        let node = TestNode::new(1, 5540);
+        let net = Loopback::new();
+        let mut mdns = BuiltinMdns::new();
+
+        let host = Host {
+            hostname: "TESTHOST",
+            ip: HOST_IPV4,
+            ipv6: &[],
+        };
+
+        block_on(async {
+            let run = pin!(mdns.run(
+                &net,
+                &net,
+                &host,
+                Some(HOST_IPV4),
+                None,
+                &node,
+                test_only_crypto(),
+            ));
+
+            let test = pin!(async {
+                wait_announced(&net, &[5540]).await;
+
+                net.lose.lock(|lose| *lose = Some(Lose::Query));
+                assert_resolves(&node, &node).await;
+
+                assert_eq!(net.queries(1).len(), 2);
+            });
+
+            match select(run, test).await {
+                Either::First(result) => panic!("The responder quit: {result:?}"),
+                Either::Second(()) => (),
+            }
+        });
+    }
+
+    /// A node that does not answer is asked for three times, at growing
+    /// intervals, and is then not found.
+    #[test]
+    fn an_absent_node_is_asked_for_three_times() {
+        with_two_nodes(async |net, nodes| {
+            let start = Instant::now();
+            let result = nodes[0].transport().resolve_commissionable_addrs(100).await;
+            let elapsed = start.elapsed();
+
+            assert_eq!(result.unwrap_err().code(), ErrorCode::NotFound);
+            assert!(
+                (Duration::from_secs(5)..Duration::from_millis(5_500)).contains(&elapsed),
+                "{elapsed:?}"
+            );
+
+            let queries = net.queries(100);
+            assert_eq!(queries.len(), 3, "{queries:?}");
+            assert!(
+                queries[1] - queries[0] >= Duration::from_secs(1),
+                "{queries:?}"
+            );
+            assert!(
+                queries[2] - queries[1] >= Duration::from_secs(2),
+                "{queries:?}"
+            );
+
+            // The next repeat would be due now, 7 s after the first query
+            Timer::after(Duration::from_millis(2_500)).await;
+            assert_eq!(net.queries(100).len(), 3);
+        });
+    }
+
+    /// A resolve that is answered at once or dropped is not asked for again.
+    #[test]
+    fn a_finished_resolve_is_not_repeated() {
+        with_two_nodes(async |net, nodes| {
+            assert_resolves(&nodes[0], &nodes[1]).await;
+
+            let absent = nodes[0].transport().resolve_commissionable_addrs(100);
+            with_timeout(Duration::from_millis(500), absent)
+                .await
+                .unwrap_err();
+
+            Timer::after(Duration::from_millis(3_500)).await;
+
+            assert_eq!(net.queries(2).len(), 1);
+            assert_eq!(net.queries(100).len(), 1);
+        });
+    }
+
+    /// Assert that node 1 resolves node 2 with a second query when the network
+    /// loses the first packet of kind `lose`, and that this is the last one
+    async fn assert_repeats(net: &Loopback, lose: Lose, nodes: &[TestNode; 2]) {
+        net.lose.lock(|next| *next = Some(lose));
+
+        assert_resolves(&nodes[0], &nodes[1]).await;
+        assert_eq!(net.lose.lock(|lose| *lose), None, "Nothing was lost");
+
+        // The next repeat would be due after 2 s
+        Timer::after(Duration::from_millis(2_500)).await;
+        assert_eq!(net.queries(2).len(), 2);
+    }
+
+    /// Wait until the nodes with these `ports` have announced themselves twice,
+    /// and everything sent was received
+    async fn wait_announced(net: &Loopback, ports: &[u16]) {
+        wait_sent(net, |sent| {
+            ports.iter().all(|expected| {
+                let answers = sent.iter().filter(|packet| port(packet) == Some(*expected));
+
+                answers.count() >= 2
+            })
+        })
+        .await;
+
+        while !net.queue.lock(|queue| queue.is_empty()) {
+            Timer::after(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Whether `packet` is a query, not an answer
+    fn is_query(packet: &[u8]) -> bool {
+        Message::from_octets(packet).is_ok_and(|message| !message.header().qr())
     }
 
     /// Assert that node `from` resolves node `to` within 5 s

@@ -36,7 +36,7 @@ extern crate alloc;
 pub(crate) mod fmt;
 
 use core::fmt::Display;
-use core::future::Future;
+use core::future::{pending, Future};
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
@@ -54,7 +54,7 @@ use crate::im::PROTO_ID_INTERACTION_MODEL;
 use crate::network::mdns::{
     merge_resolve_candidate, score_ip_address_on_link, BrowseIds, MdnsBrowse, MdnsBrowseMatch,
     MdnsBrowseQuery, MdnsBrowseState, MdnsRemoteService, MdnsResolveState, ResolvedAddr,
-    ResolvedNode, MAX_BROWSE_IDS, MAX_RESOLVE_CANDIDATES,
+    ResolvedNode, MAX_BROWSE_IDS, MAX_RESOLVE_CANDIDATES, RESOLVE_REPEAT_INTERVALS_MS,
 };
 use crate::network::{MatterRemoteService, NetworkMulticast};
 use crate::sc::{sc_write, OpCode, SCStatusCodes, StatusReport, PROTO_ID_SECURE_CHANNEL};
@@ -66,7 +66,7 @@ use crate::utils::init::{init, Init};
 #[cfg(feature = "groups")]
 use crate::utils::ipv6::compute_group_multicast_addr;
 use crate::utils::storage::{pooled::Buffers, ParseBuf, Vec, WriteBuf};
-use crate::utils::timers::{with_timeout, Duration, Timer};
+use crate::utils::timers::{with_timeout, Duration, Instant, Timer};
 
 use crate::utils::sync::blocking::{CellMutex, Mutex};
 use crate::utils::sync::{
@@ -627,6 +627,88 @@ impl Transport {
             .modify(|state| (false, matches!(state, MdnsResolveState::InFlight { .. })))
     }
 
+    /// Note that the first query for the in-flight resolve of `service` was sent,
+    /// so that it is repeated while there is no answer
+    /// (see [`Self::wait_mdns_resolve_repeat`]).
+    pub(crate) fn mdns_resolve_queried(&self, service: &MatterRemoteService) {
+        self.mdns_resolve.modify(|state| match state {
+            MdnsResolveState::InFlight {
+                service: in_flight,
+                queries: queries @ 0,
+                repeat_at,
+            } if in_flight == service => {
+                Self::schedule_resolve_repeat(queries, repeat_at);
+
+                (true, ())
+            }
+            // Answered, timed out or dropped in the meantime
+            _ => (false, ()),
+        });
+    }
+
+    /// Wait until the query of an in-flight resolve is to be repeated.
+    ///
+    /// [`Self::take_mdns_resolve_repeat`] then takes the repeat, unless the
+    /// resolve is over by then.
+    pub(crate) async fn wait_mdns_resolve_repeat(&self) {
+        let mut next = self.mdns_resolve.access(Self::next_resolve_repeat);
+
+        loop {
+            let changed = self.mdns_resolve.wait(|state| {
+                let current = Self::next_resolve_repeat(state);
+
+                (current != next).then_some(current)
+            });
+
+            let due = async {
+                match next {
+                    Some(at) => Timer::at(at).await,
+                    None => pending().await,
+                }
+            };
+
+            match select(changed, due).await {
+                Either::First(current) => next = current,
+                Either::Second(()) => break,
+            }
+        }
+    }
+
+    /// Take a due repeat of a query: the service to query for again right away.
+    pub(crate) fn take_mdns_resolve_repeat(&self) -> Option<MatterRemoteService> {
+        let now = Instant::now();
+
+        self.mdns_resolve.modify(|state| match state {
+            MdnsResolveState::InFlight {
+                service,
+                queries,
+                repeat_at,
+            } if repeat_at.is_some_and(|at| at <= now) => {
+                Self::schedule_resolve_repeat(queries, repeat_at);
+
+                (true, Some(service.clone()))
+            }
+            _ => (false, None),
+        })
+    }
+
+    /// When the next query of the in-flight resolves is to be repeated.
+    fn next_resolve_repeat(state: &MdnsResolveState) -> Option<Instant> {
+        match state {
+            MdnsResolveState::InFlight { repeat_at, .. } => *repeat_at,
+            _ => None,
+        }
+    }
+
+    /// Count a query sent now, and set when it is due again.
+    fn schedule_resolve_repeat(queries: &mut u8, repeat_at: &mut Option<Instant>) {
+        *repeat_at = RESOLVE_REPEAT_INTERVALS_MS
+            .get(*queries as usize)
+            .map(|interval| Instant::now() + Duration::from_millis(*interval));
+
+        *queries += 1;
+    }
+
     /// Deposit a discovered [`MdnsRemoteService`] against an in-flight resolve
     /// request, transitioning it to `Resolved` if the answer's instance name
     /// matches. Best-effort: a non-matching, address-less, or absent request is
@@ -669,7 +751,7 @@ impl Transport {
         };
 
         self.mdns_resolve.modify(|state| match state {
-            MdnsResolveState::InFlight { service }
+            MdnsResolveState::InFlight { service, .. }
                 if service.matches_instance(&answer.instance_name) =>
             {
                 let mut addrs = Vec::new();
@@ -975,7 +1057,8 @@ impl Transport {
 
     /// The mDNS resolve timeout used when auto-establishing a session
     /// (CASE operational resolve, or PASE commissionable resolve).
-    /// Single-shot for now (no backoff re-query); see follow-ups.
+    /// The built-in mDNS responder sends its query up to three times within it:
+    /// at once, and unless answered, about 1 s and 3 s later.
     pub const RESOLVE_TIMEOUT_MS: u32 = 5_000;
 
     /// How long resolves and Check-Ins wait for an mDNS responder to be
@@ -1174,6 +1257,8 @@ impl MdnsResponder<'_> {
                     let service = service.clone();
                     *state = MdnsResolveState::InFlight {
                         service: service.clone(),
+                        queries: 0,
+                        repeat_at: None,
                     };
                     Some(service)
                 }
@@ -1223,7 +1308,7 @@ impl Drop for MdnsResponder<'_> {
         // Hand back what is in flight: nobody may be serving it any more. When
         // another responder is, it just takes it again.
         transport.mdns_resolve.modify(|state| {
-            let MdnsResolveState::InFlight { service } = state else {
+            let MdnsResolveState::InFlight { service, .. } = state else {
                 return (false, ());
             };
 
