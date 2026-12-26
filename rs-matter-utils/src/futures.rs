@@ -28,7 +28,7 @@ pub use embassy_futures::select::{
     select, select3, select4, select_array, select_slice, Either, Either3, Either4, Select,
     Select3, Select4, SelectArray,
 };
-pub use embassy_futures::yield_now;
+pub use embassy_futures::{poll_once, yield_now};
 
 /// A trait for coalescing the outputs of the `Select*` and `Join*` futures.
 ///

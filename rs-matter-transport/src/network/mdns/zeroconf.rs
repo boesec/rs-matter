@@ -33,9 +33,9 @@ use zeroconf::txt_record::TTxtRecord;
 use zeroconf::{BrowserEvent, MdnsBrowser, ServiceDiscovery, ServiceType};
 
 use crate::error::{Error, ErrorCode};
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES};
 use crate::network::MatterLocalService;
-use crate::utils::futures::{select3, Coalesce};
+use crate::utils::futures::{select3, select_array, Coalesce};
 use crate::utils::storage;
 use crate::utils::timers::Timer;
 use crate::MdnsResponder;
@@ -83,7 +83,14 @@ impl ZeroconfMdns {
     pub async fn run(&mut self, node: &dyn TransportHost) -> Result<(), Error> {
         let responder = node.transport().mdns_responder();
         let mut respond = pin!(self.run_respond(node));
-        let mut resolve = pin!(Self::run_resolve(node, &responder));
+        // Serve as many resolve requests at the same time as the transport places
+        let mut resolve = pin!(async {
+            select_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|_| {
+                Self::run_resolve(node, &responder)
+            }))
+            .await
+            .0
+        });
         let mut browse = pin!(Self::run_browse(node, &responder));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -133,7 +140,7 @@ impl ZeroconfMdns {
 
             let (discovered, _stop) = Self::spawn_browser(service_type);
 
-            while node.transport().mdns_resolve_in_flight() {
+            while node.transport().mdns_resolve_in_flight_for(&service) {
                 Self::drain(&discovered, |svc| {
                     if svc.name() != &label {
                         return;

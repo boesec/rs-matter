@@ -29,9 +29,9 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 use zbus::Connection;
 
 use crate::error::Error;
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES};
 use crate::network::MatterLocalService;
-use crate::utils::futures::{select3, Coalesce};
+use crate::utils::futures::{select3, select_array, Coalesce};
 use crate::utils::storage;
 use crate::utils::timers::{Duration, Timer};
 use crate::utils::zbus_proxies::resolve::manager::ManagerProxy;
@@ -95,7 +95,14 @@ impl ResolveMdns {
 
         let responder = node.transport().mdns_responder();
         let mut respond = pin!(self.run_respond(node));
-        let mut resolve = pin!(Self::run_resolve(node, &responder, &connection));
+        // Serve as many resolve requests at the same time as the transport places
+        let mut resolve = pin!(async {
+            select_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|_| {
+                Self::run_resolve(node, &responder, &connection)
+            }))
+            .await
+            .0
+        });
         let mut browse = pin!(Self::run_browse(node, &responder, &connection));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -197,7 +204,7 @@ impl ResolveMdns {
 
             let resolve = ManagerProxy::new(connection).await?;
 
-            while node.transport().mdns_resolve_in_flight() {
+            while node.transport().mdns_resolve_in_flight_for(&service) {
                 if let Ok((srv_data, txt_data, _cn, _ct, _cd, _fl)) = resolve
                     .resolve_service(IF_INDEX_ANY, &label, service_type, "local", AF_UNSPEC, 0)
                     .await
