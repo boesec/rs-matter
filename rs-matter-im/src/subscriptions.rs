@@ -939,6 +939,12 @@ struct SubscriptionsInner<const N: usize> {
     /// `Subscriptions::replace` can still observe and cancel an in-flight
     /// subscription.
     reporting: Vec<Reporting, N>,
+    /// The subscriptions whose priming report is under way, each with its ID
+    /// and the attribute change ID it was accepted at. Such a subscription is
+    /// neither in `subscriptions` nor in `reporting` until its `ReportContext`
+    /// completes, yet the changes made since it was accepted have to be kept
+    /// for its first report after the priming one.
+    priming: Vec<(u32, u64), N>,
 }
 
 impl<const N: usize> SubscriptionsInner<N> {
@@ -951,6 +957,7 @@ impl<const N: usize> SubscriptionsInner<N> {
             subscriptions: Vec::new(),
             changed_attrs: ChangedAttrs::new(),
             reporting: Vec::new(),
+            priming: Vec::new(),
         }
     }
 
@@ -962,6 +969,7 @@ impl<const N: usize> SubscriptionsInner<N> {
             subscriptions <- Vec::init(),
             changed_attrs <- ChangedAttrs::init(),
             reporting <- Vec::init(),
+            priming <- Vec::init(),
         })
     }
 
@@ -1031,6 +1039,11 @@ impl<const N: usize> SubscriptionsInner<N> {
             // priming report has consumed the events.
             max_seen_event_number: 0,
         };
+
+        // With a full list the change IDs of this subscription are not protected
+        // while it primes. The list is as long as the table, so that takes a
+        // context which outlived `clear`.
+        let _ = self.priming.push((id, max_seen_attr_change_id));
 
         info!(
             "Added subscription {:?}, min_int_secs: {}, max_int_secs: {}",
@@ -1157,6 +1170,10 @@ impl<const N: usize> SubscriptionsInner<N> {
             .position(|reporting| reporting.sub.ids.id == sub.ids.id)
             .and_then(|index| self.reporting.swap_remove(index).cancelled);
 
+        if let Some(index) = self.priming.iter().position(|(id, _)| *id == sub.ids.id) {
+            self.priming.swap_remove(index);
+        }
+
         if let Some(reason) = cancelled {
             info!(
                 "In-flight subscription {:?} cancelled during reporting: {}",
@@ -1200,20 +1217,29 @@ impl<const N: usize> SubscriptionsInner<N> {
     }
 
     /// Remove entries that every subscription has already reported on.
+    ///
+    /// Report contexts temporarily own subscriptions outside the table. Their
+    /// watermarks still protect changes that must be reported later:
+    /// - A background report in flight counts with the watermark it began with.
+    ///   If it fails, that is what the subscription is left with, and the changes
+    ///   it did not deliver are reported by the retry.
+    /// - A priming report in flight counts with the watermark its subscription
+    ///   was accepted at.
+    ///
+    /// So the purge does not have to wait until no report is in flight, which
+    /// with a slow subscriber and several reporters might be never.
     fn purge_reported_changes(&mut self) {
-        // Report contexts temporarily own subscriptions outside this table,
-        // including fresh subscriptions whose priming report is not complete.
-        // Their watermarks still protect changes that must be reported later.
-        if self.subscriptions_count > self.subscriptions.len() {
-            return;
-        }
-
-        if let Some(min_seen_attr_change_id) = self
-            .subscriptions
+        let in_table = self.subscriptions.iter().map(|s| s.max_seen_attr_change_id);
+        let reporting = self
+            .reporting
             .iter()
-            .map(|s| s.max_seen_attr_change_id)
-            .min()
-        {
+            .filter(|reporting| reporting.cancelled.is_none())
+            .map(|reporting| reporting.sub.max_seen_attr_change_id);
+        let priming = self.priming.iter().map(|(_, change_id)| *change_id);
+
+        let in_flight = Iterator::chain(reporting, priming);
+
+        if let Some(min_seen_attr_change_id) = Iterator::chain(in_table, in_flight).min() {
             self.changed_attrs.purge_up_to(min_seen_attr_change_id);
         } else {
             self.changed_attrs.clear();
@@ -4688,6 +4714,124 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// A report that is in flight for a long time does not keep the changes
+    /// which every subscription has seen, the one in flight included.
+    #[test]
+    fn purge_removes_seen_changes_while_a_report_is_in_flight() {
+        let subs: Subscriptions<2> = Subscriptions::new();
+        let subs_bufs: SubscriptionsBuffers<2> = SubscriptionsBuffers::new();
+        let now = Instant::now();
+        add_sub(&subs, &subs_bufs, now, 1, 100, 1, 60).set_keep();
+        add_sub(&subs, &subs_bufs, now, 1, 101, 1, 60).set_keep();
+
+        subs.notify_attr_changed(1, 2, 3);
+        let later = now + Duration::from_secs(2);
+
+        // Both report the change, the first one successfully
+        let mut done = subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .unwrap();
+        let mut slow = subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .unwrap();
+        done.set_keep();
+        drop(done);
+
+        // The slow one has not seen it yet
+        subs.purge_reported_changes();
+        subs.state
+            .lock(|state| assert!(state.changed_attrs.contains_since(1, 2, 3, 0)));
+
+        slow.set_keep();
+        drop(slow);
+
+        // Another change, and the slow subscription is in flight again, with a
+        // watermark past the first change
+        subs.notify_attr_changed(4, 5, 6);
+        let later = later + Duration::from_secs(2);
+        let mut done = subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .unwrap();
+        let mut slow = subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .unwrap();
+        done.set_keep();
+        drop(done);
+
+        subs.purge_reported_changes();
+        subs.state.lock(|state| {
+            assert!(!state.changed_attrs.contains_since(1, 2, 3, 0));
+            assert!(state.changed_attrs.contains_since(4, 5, 6, 0));
+        });
+
+        // The report fails: the change it did not deliver is still there for
+        // the retry
+        let slow_node = slow.subscription().ids().peer_node_id;
+        slow.set_keep_retry();
+        drop(slow);
+        subs.purge_reported_changes();
+
+        // Past the back-off of the retry, and short of the keep-alive of the other
+        let mut retry = subs
+            .report(
+                later + Duration::from_secs(10),
+                0,
+                KeepAlive::Default,
+                false,
+                &subs_bufs,
+            )
+            .unwrap();
+        assert_eq!(retry.subscription().ids().peer_node_id, slow_node);
+        assert!(retry.should_report_attr(4, 5, 6));
+        assert!(!retry.should_report_attr(1, 2, 3));
+        retry.set_keep();
+        drop(retry);
+
+        subs.purge_reported_changes();
+        subs.state.lock(|state| {
+            assert!(state.changed_attrs.entries.is_empty());
+            assert!(state.priming.is_empty());
+        });
+    }
+
+    /// A priming report in flight protects the changes since its subscription
+    /// was accepted, and no older ones.
+    #[test]
+    fn purge_removes_older_changes_while_a_priming_report_is_in_flight() {
+        let subs: Subscriptions<2> = Subscriptions::new();
+        let subs_bufs: SubscriptionsBuffers<2> = SubscriptionsBuffers::new();
+        let now = Instant::now();
+        add_sub(&subs, &subs_bufs, now, 1, 100, 1, 60).set_keep();
+
+        subs.notify_attr_changed(1, 2, 3);
+        let mut priming = add_sub(&subs, &subs_bufs, now, 1, 101, 1, 60);
+        subs.notify_attr_changed(4, 5, 6);
+
+        let mut report = subs
+            .report(
+                now + Duration::from_secs(2),
+                0,
+                KeepAlive::Default,
+                false,
+                &subs_bufs,
+            )
+            .unwrap();
+        assert_eq!(report.subscription().ids().peer_node_id, 100);
+        report.set_keep();
+        drop(report);
+
+        subs.purge_reported_changes();
+        subs.state.lock(|state| {
+            assert_eq!(state.priming.len(), 1);
+            assert!(!state.changed_attrs.contains_since(1, 2, 3, 0));
+            assert!(state.changed_attrs.contains_since(4, 5, 6, 0));
+        });
+
+        priming.set_keep();
+        drop(priming);
+        subs.state.lock(|state| assert!(state.priming.is_empty()));
     }
 
     #[test]
