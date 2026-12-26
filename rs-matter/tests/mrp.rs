@@ -41,7 +41,10 @@
 //! - a peer which acknowledges, calls `Exchange::flush` and then blocks the
 //!   executor (as slow PASE / CASE crypto does) gets no retransmission;
 //! - a reliable message that is never delivered fails at the sender with
-//!   `TxTimeout` after the maximum number of transmissions, instead of hanging.
+//!   `TxTimeout` after the maximum number of transmissions, instead of hanging;
+//! - a subscriber which is busy with the last chunk of its first report, and
+//!   acknowledges it only with its status response after the device's
+//!   retransmissions ran out, still gets its subscription.
 //!
 //! Both nodes advertise a small session active interval so that
 //! retransmissions happen within tens of milliseconds.
@@ -1641,6 +1644,154 @@ fn test_send_fails_after_max_transmissions() {
             device_stats.offered.get(),
             0,
             "the device never saw the message, so it had nothing to send"
+        );
+    });
+}
+
+/// A subscriber that takes in the whole first report before it answers its last
+/// chunk, on the thread that also sends its acknowledgements: for longer than the
+/// device retransmits, the device hears nothing. The subscriber then acknowledges
+/// with its status response, and the device completes the subscription.
+///
+/// The device used to fail the report with `TxTimeout` the moment its
+/// retransmissions ran out, and the status response arrived on an exchange it
+/// had closed. The subscriber was left without a subscription, and one that needs
+/// about as long for every attempt never got one.
+#[test]
+fn test_subscriber_answering_the_last_chunk_after_the_retransmissions() {
+    init_env_logger();
+
+    // The retransmissions of a reliable message after its first transmission
+    const RETRANSMISSIONS: u32 = 5;
+
+    // The longest wait of the MRP backoff ladder with `FAST_SAI_MS`: the one
+    // after the last retransmission, with the largest jitter
+    const LAST_BACKOFF_MS: u64 = FAST_SAI_MS as u64 * 11 / 10 * 16 * 16 * 16 * 16 / 10_000 * 5 / 4;
+
+    spawn_with_large_stack(|| {
+        let device = new_matter();
+        let client = new_matter();
+
+        install_session(&device, DEVICE_NODE_ID, CLIENT_NODE_ID);
+        install_session(&client, CLIENT_NODE_ID, DEVICE_NODE_ID);
+        add_admin_acl(&device);
+
+        let crypto = test_only_crypto();
+        let buffers: MatterBuffers = MatterBuffers::new();
+        let state = InteractionModelState::<3, 0>::new();
+
+        let mut rand = crypto.rand().unwrap();
+        let on_off_handler = on_off::OnOffHandler::new_standalone(
+            Dataver::new_rand(&mut rand),
+            1,
+            rs_matter::persist::VENDOR_KEYS_START + 0x10,
+            TestOnOffDeviceLogic::new(false),
+        );
+        let handler = E2eTestHandler::new(&device, rand, on_off_handler);
+
+        let kv = device.kv(DummyKvBlobStore);
+        let dm = InteractionModel::new(&device, &crypto, &buffers, &handler, &kv, &state);
+        let responder = Responder::new_default(&dm);
+
+        let device_stats = LinkStats::new(DEVICE_NODE_ID);
+        let client_stats = LinkStats::new(CLIENT_NODE_ID);
+
+        futures_lite::future::block_on(run_link(
+            &device,
+            &client,
+            (LossMode::Reliable, &device_stats),
+            (LossMode::Reliable, &client_stats),
+            async { select(responder.run::<4>(), dm.run()).coalesce().await },
+            async {
+                warm_up(&client).await?;
+
+                // The ack which ends the warm-up is still to leave the client
+                while client_stats.standalone_acks.get() == 0 {
+                    Timer::after(Duration::from_millis(10)).await;
+                }
+
+                device_stats.reset_counts();
+                client_stats.reset_counts();
+
+                // The client's transport acknowledges a retransmission it receives
+                // on its own. A busy subscriber does not: it sends nothing at all.
+                client_stats.mode.set(LossMode::DropStandaloneAcks);
+
+                let ep0_att1 = GenericPath::new(
+                    Some(0),
+                    Some(echo_cluster::ID),
+                    Some(echo_cluster::AttributesDiscriminants::Att1 as u32),
+                );
+                let read_input = [AttrPath::from_gp(&ep0_att1)];
+                let read_expected = [attr_data_path!(ep0_att1, Some(&0x1234u16))];
+
+                // The subscribe request, and the first report: one chunk, so
+                // also its last
+                let mut exchange = initiate_exchange(&client).await?;
+                run_im_test(
+                    &mut exchange,
+                    &TLVTest::subscribe(
+                        TestSubscribeReq {
+                            min_int_floor: 0,
+                            max_int_ceil: 1,
+                            ..TestSubscribeReq::reqs(&read_input)
+                        },
+                        TestReportDataMsg {
+                            subscription_id: Some(1),
+                            attr_reports: Some(&read_expected),
+                            ..Default::default()
+                        },
+                        ReplyProcessor::remove_attr_dataver,
+                    ),
+                )
+                .await?;
+
+                // Busy until the device has retransmitted the report for the last
+                // time, and then for longer than it waits before any retransmission
+                while device_stats.retransmissions.get() < RETRANSMISSIONS {
+                    Timer::after(Duration::from_millis(10)).await;
+                }
+
+                Timer::after(Duration::from_millis(3 * LAST_BACKOFF_MS)).await;
+
+                assert_eq!(
+                    client_stats.delivered.get(),
+                    1,
+                    "the subscriber should have sent nothing but its request so far"
+                );
+
+                // No longer busy. The status response acknowledges the report,
+                // and the device answers it with the subscribe response
+                client_stats.mode.set(LossMode::Reliable);
+
+                run_im_test(
+                    &mut exchange,
+                    &TLVTest::subscribe_final(
+                        StatusResp::default(),
+                        SubscribeResp::new(1, 40),
+                        ReplyProcessor::none,
+                    ),
+                )
+                .await?;
+                exchange.acknowledge().await?;
+
+                // Let the last ack reach the device before the link is torn down.
+                Timer::after(Duration::from_millis(300)).await;
+
+                Ok(())
+            },
+        ))
+        .unwrap();
+
+        assert_eq!(
+            device_stats.retransmissions.get(),
+            RETRANSMISSIONS,
+            "the device should have retransmitted the report, and nothing else"
+        );
+        assert_eq!(
+            device_stats.im_messages.get(),
+            1 + RETRANSMISSIONS + 1,
+            "the device should have sent the report, its retransmissions and the subscribe response"
         );
     });
 }

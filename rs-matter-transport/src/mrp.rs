@@ -72,6 +72,21 @@ const MRP_JITTER_RAND_MAX: u8 = u8::MAX;
 /// the time the message spends being retransmitted on the wire.
 pub(crate) const MRP_EXPECTED_PROCESSING_MS: u64 = 30_000;
 
+/// How long a peer may take to answer a message it has received: the allowance
+/// for its upper layer to process the message, and the time its answer may spend
+/// being retransmitted before it reaches us, paced by our own retry interval
+/// `local_active_interval_ms` - the peer is answering a message it just received
+/// from us, so it takes us for active.
+pub(crate) fn peer_answer_timeout_ms(local_active_interval_ms: u32) -> u64 {
+    MRP_EXPECTED_PROCESSING_MS
+        + RetransEntry::retransmission_timeout_ms(
+            local_active_interval_ms,
+            local_active_interval_ms,
+            0,
+            true,
+        )
+}
+
 /// The `SESSION_IDLE_INTERVAL` assumed for a peer that does not advertise one:
 /// the Matter Core spec default.
 pub(crate) const MRP_DEFAULT_IDLE_INTERVAL_MS: u32 = 500;
@@ -141,6 +156,9 @@ pub struct RetransEntry {
     msg_ctr: Option<u32>,
     /// The retransmission counter
     counter: u16,
+    /// Whether the sender waits for the peer's answer once the retransmissions
+    /// have run out (see [`RetransEntry::await_late_answer`])
+    late_answer: bool,
 }
 
 impl RetransEntry {
@@ -149,7 +167,38 @@ impl RetransEntry {
             base_delay_interval_ms: Self::base_interval_ms(base_delay_interval_ms),
             msg_ctr,
             counter: 0,
+            late_answer: false,
         }
+    }
+
+    /// Whether to wait for the peer's answer once the retransmissions of the
+    /// message have run out, instead of failing right away.
+    ///
+    /// That is for a message in the middle of an exchange which the peer answers
+    /// with a message of its own: the peer was there a moment ago, and if it
+    /// then acknowledges none of the transmissions, it is more likely busy than
+    /// gone. A node that handles a message on the thread which also sends its
+    /// acknowledgements - the last chunk of a large report, say, after which a
+    /// subscriber takes in all that was reported - sends nothing until it is
+    /// done, and then acknowledges with its answer.
+    ///
+    /// Not for a message that opens an exchange: nothing says that its peer is
+    /// reachable at all, and an unreachable peer should be found out as fast as
+    /// the retransmissions allow. And not for a message which the peer does not
+    /// answer: there is nothing to wait for but an acknowledgement, which a peer
+    /// that is still there sends for every retransmission it receives.
+    pub fn await_late_answer(mut self, late_answer: bool) -> Self {
+        self.late_answer = late_answer;
+        self
+    }
+
+    /// Whether all retransmissions of the message went out, and what the sender
+    /// waits for now is the peer's late answer, not the time for another
+    /// retransmission. That wait is longer by
+    /// [`peer_answer_timeout_ms`]; when it is over, the next
+    /// [`RetransEntry::pre_send`] fails with `TxTimeout` as it always did.
+    pub fn awaits_late_answer(&self) -> bool {
+        self.late_answer && self.counter >= MRP_MAX_TRANSMISSIONS
     }
 
     fn base_interval_ms(base_delay_interval_ms: Option<u32>) -> u32 {
@@ -269,6 +318,9 @@ pub struct ReliableMessage {
     pub(crate) retrans: Option<RetransEntry>,
     pub(crate) ack: Option<AckEntry>,
     pub(crate) received_at: Option<Instant>,
+    /// Whether the peer answers the next reliable message with a message of its
+    /// own (see [`ReliableMessage::expect_answer`])
+    pub(crate) answer_expected: bool,
 }
 
 impl ReliableMessage {
@@ -278,6 +330,23 @@ impl ReliableMessage {
 
     pub fn is_retrans_pending(&self) -> bool {
         self.retrans.is_some()
+    }
+
+    /// Announce that the peer answers the next reliable message sent on the
+    /// exchange with a message of its own. If the message is not the first one
+    /// of the exchange, the sender then waits for that answer when the
+    /// retransmissions have run out (see [`RetransEntry::await_late_answer`]).
+    pub fn expect_answer(&mut self) {
+        self.answer_expected = true;
+    }
+
+    /// Whether the retransmissions of the last message have run out, and the
+    /// sender waits for the peer's late answer (see
+    /// [`RetransEntry::awaits_late_answer`]).
+    pub fn awaits_late_answer(&self) -> bool {
+        self.retrans
+            .as_ref()
+            .is_some_and(RetransEntry::awaits_late_answer)
     }
 
     pub fn is_ack_pending(&self) -> bool {
@@ -348,8 +417,17 @@ impl ReliableMessage {
                     Err(ErrorCode::TxTimeout)?;
                 }
             } else {
-                self.retrans = Some(RetransEntry::new(Some(retry_interval_ms), msg_ctr));
+                // In the middle of an exchange - the message acknowledges one of
+                // the peer's - and to be answered by the peer
+                let late_answer = self.answer_expected && tx_proto.get_ack().is_some();
+
+                self.retrans = Some(
+                    RetransEntry::new(Some(retry_interval_ms), msg_ctr)
+                        .await_late_answer(late_answer),
+                );
             }
+
+            self.answer_expected = false;
         }
 
         self.received_at = None;
@@ -604,6 +682,120 @@ mod tests {
             unwrap!(mrp.retrans.as_ref()).delay_ms(0, 0),
             RetransEntry::backoff_ms(15_000, 1, 0)
         );
+    }
+
+    /// A message in the middle of an exchange which the peer is to answer: once
+    /// all its retransmissions went out, the sender waits for the peer's late
+    /// answer - and only then, so the retransmissions keep their pace. When that
+    /// wait is over, the message fails with `TxTimeout` as any other.
+    #[test]
+    fn answer_to_the_peer_awaits_a_late_answer_after_the_last_retransmission() {
+        let mut mrp = ReliableMessage::new();
+
+        unwrap!(mrp.post_recv(&plain(5), &proto(true)));
+        mrp.expect_answer();
+
+        let tx_plain = plain(20);
+        let mut tx_proto = proto(true);
+        unwrap!(mrp.pre_send(&tx_plain, &mut tx_proto, Some(tx_plain.ctr), 300));
+        assert_eq!(tx_proto.get_ack(), Some(5));
+
+        for _ in 0..MRP_MAX_TRANSMISSIONS {
+            assert!(!mrp.awaits_late_answer());
+            unwrap!(mrp.pre_send(&tx_plain, &mut proto(true), Some(tx_plain.ctr), 300));
+        }
+
+        assert!(mrp.awaits_late_answer());
+
+        let err = unwrap!(mrp
+            .pre_send(&tx_plain, &mut proto(true), Some(tx_plain.ctr), 300)
+            .err());
+        assert_eq!(err.code(), ErrorCode::TxTimeout);
+        assert!(!mrp.awaits_late_answer());
+    }
+
+    /// The peer's answer, however late, ends the wait: it acknowledges the message.
+    #[test]
+    fn late_answer_acknowledges_the_message() {
+        let mut mrp = ReliableMessage::new();
+
+        unwrap!(mrp.post_recv(&plain(5), &proto(true)));
+        mrp.expect_answer();
+
+        let tx_plain = plain(20);
+        for _ in 0..=MRP_MAX_TRANSMISSIONS {
+            unwrap!(mrp.pre_send(&tx_plain, &mut proto(true), Some(tx_plain.ctr), 300));
+        }
+        assert!(mrp.awaits_late_answer());
+
+        let mut rx_proto = proto(true);
+        rx_proto.set_ack(Some(tx_plain.ctr));
+        unwrap!(mrp.post_recv(&plain(6), &rx_proto));
+
+        assert!(!mrp.is_retrans_pending());
+        assert!(!mrp.awaits_late_answer());
+        assert!(mrp.is_ack_pending());
+    }
+
+    /// A message which the peer does not answer with one of its own fails as
+    /// soon as its retransmissions run out, and so does the message after one
+    /// that was to be answered: the announcement holds for one message.
+    #[test]
+    fn message_without_an_answer_awaits_no_late_answer() {
+        let mut mrp = ReliableMessage::new();
+
+        unwrap!(mrp.post_recv(&plain(5), &proto(true)));
+        mrp.expect_answer();
+        unwrap!(mrp.pre_send(&plain(19), &mut proto(true), Some(19), 300));
+
+        let mut rx_proto = proto(true);
+        rx_proto.set_ack(Some(19));
+        unwrap!(mrp.post_recv(&plain(6), &rx_proto));
+
+        let tx_plain = plain(20);
+        for _ in 0..=MRP_MAX_TRANSMISSIONS {
+            let mut tx_proto = proto(true);
+            unwrap!(mrp.pre_send(&tx_plain, &mut tx_proto, Some(tx_plain.ctr), 300));
+            assert_eq!(tx_proto.get_ack(), Some(6));
+            assert!(!mrp.awaits_late_answer());
+        }
+
+        let err = unwrap!(mrp
+            .pre_send(&tx_plain, &mut proto(true), Some(tx_plain.ctr), 300)
+            .err());
+        assert_eq!(err.code(), ErrorCode::TxTimeout);
+    }
+
+    /// A message which opens an exchange acknowledges nothing: nothing says that
+    /// its peer is there, so it fails as soon as its retransmissions run out,
+    /// answer expected or not.
+    #[test]
+    fn message_opening_an_exchange_awaits_no_late_answer() {
+        let mut mrp = ReliableMessage::new();
+        mrp.expect_answer();
+
+        let tx_plain = plain(20);
+        for _ in 0..=MRP_MAX_TRANSMISSIONS {
+            unwrap!(mrp.pre_send(&tx_plain, &mut proto(true), Some(tx_plain.ctr), 300));
+            assert!(!mrp.awaits_late_answer());
+        }
+
+        let err = unwrap!(mrp
+            .pre_send(&tx_plain, &mut proto(true), Some(tx_plain.ctr), 300)
+            .err());
+        assert_eq!(err.code(), ErrorCode::TxTimeout);
+    }
+
+    /// The time a peer gets to answer is what a receiver waits for an answer
+    /// to an acknowledged message: its processing, and the retransmissions of
+    /// its answer.
+    #[test]
+    fn peer_answer_timeout_is_processing_plus_the_peers_retransmissions() {
+        assert_eq!(
+            peer_answer_timeout_ms(300),
+            MRP_EXPECTED_PROCESSING_MS + RetransEntry::retransmission_timeout_ms(300, 300, 0, true)
+        );
+        assert!(peer_answer_timeout_ms(1000) > peer_answer_timeout_ms(300));
     }
 
     /// A reliable send with a *different* counter while a retransmission is

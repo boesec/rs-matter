@@ -657,17 +657,10 @@ impl Session {
                     false,
                 );
 
-                // Inbound: the peer's answer reaching us, paced by our own retry
-                // configuration. Always active - the peer is answering a message
-                // it just received, so it is demonstrably awake.
-                let inbound = mrp::RetransEntry::retransmission_timeout_ms(
-                    local_active_interval_ms,
-                    local_active_interval_ms,
-                    0,
-                    true,
-                );
-
-                outbound + mrp::MRP_EXPECTED_PROCESSING_MS + inbound
+                // The peer's processing, and inbound: its answer reaching us, paced
+                // by our own retry configuration. Always active - the peer is
+                // answering a message it just received, so it is demonstrably awake.
+                outbound + mrp::peer_answer_timeout_ms(local_active_interval_ms)
             }
         }
     }
@@ -4017,8 +4010,73 @@ mod tests {
 
         let exch = unwrap!(sess.exchanges[0].as_mut());
 
-        assert_eq!(exch.retrans_delay_ms(0, 0), Some(330));
-        assert_eq!(exch.retrans_delay_ms(0, 300), Some(630));
+        assert_eq!(exch.retrans_delay_ms(0, 0, 0), Some(330));
+        assert_eq!(exch.retrans_delay_ms(0, 300, 0), Some(630));
+    }
+
+    /// A message in the middle of an exchange which the peer is to answer, but
+    /// does not even acknowledge, is given up within a bound: the retransmissions
+    /// at their usual pace, and after the last one the time the peer gets to
+    /// answer, once. A message that opens an exchange never gets that time.
+    #[test]
+    fn retrans_delay_adds_the_peer_answer_time_after_the_last_retransmission_only() {
+        use crate::exchange::{InitiatorState, ResponderState};
+
+        const PEER_ANSWER_MS: u64 = 34_000;
+
+        // The waits of the only exchange of `sess` for an acknowledgement, from
+        // the first transmission of a message until the sender gives up
+        fn ladder(sess: &mut Session, answer: bool) -> [u64; 6] {
+            let mut tx = PacketHdr::new();
+            tx.proto.set_reliable();
+
+            unwrap!(sess.exchanges[0].as_mut()).mrp.expect_answer();
+
+            let mut delays = [0; 6];
+
+            for delay in &mut delays {
+                unwrap!(sess.pre_send(Some(0), &mut tx));
+                assert_eq!(tx.proto.get_ack().is_some(), answer);
+
+                let exch = unwrap!(sess.exchanges[0].as_mut());
+                *delay = unwrap!(exch.retrans_delay_ms(0, 0, PEER_ANSWER_MS));
+            }
+
+            let err = unwrap!(sess.pre_send(Some(0), &mut tx).err());
+            assert_eq!(err.code(), ErrorCode::TxTimeout);
+
+            delays
+        }
+
+        let new_sess = || {
+            let mut sess = Session::new(1, 100, false, udp(5540), Some(0x22), 300, 300, 4000);
+            sess.set_local_nodeid(0x11);
+            sess
+        };
+
+        // A message which opens an exchange
+        let mut sess = new_sess();
+        unwrap!(sess.add_exch(2, Role::Initiator(InitiatorState::Owned)));
+        let opening = ladder(&mut sess, false);
+
+        assert_eq!(opening[0], 330);
+        assert!(opening.iter().sum::<u64>() < 6_000);
+
+        // A message after one of the peer's
+        let mut sess = new_sess();
+        unwrap!(sess.add_exch(2, Role::Responder(ResponderState::Owned)));
+
+        let mut rx = PacketHdr::new();
+        rx.plain.ctr = 1;
+        rx.proto.exch_id = 2;
+        rx.proto.set_initiator();
+        rx.proto.set_reliable();
+        unwrap!(sess.post_recv(&Address::default(), &rx));
+
+        let answer = ladder(&mut sess, true);
+
+        assert_eq!(answer[..5], opening[..5]);
+        assert_eq!(answer[5], opening[5] + PEER_ANSWER_MS);
     }
 
     /// Sessions whose counters start at different random values pick different
