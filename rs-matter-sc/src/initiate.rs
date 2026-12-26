@@ -266,14 +266,24 @@ async fn establish_case<M: ScHost, C: Crypto>(
 
     let mut last_err = Some(Error::from(ErrorCode::NotFound));
 
-    for addr in resolved.candidates() {
+    let mut addrs = resolved.candidates().peekable();
+
+    while let Some(addr) = addrs.next() {
         let peer = match transport {
             TransportPreference::Mrp => Address::Udp(addr),
             TransportPreference::LargePayload => Address::Tcp(addr),
         };
 
         match Exchange::initiate_plaintext(matter.transport(), crypto, peer).await {
-            Ok(exchange) => {
+            Ok(mut exchange) => {
+                // An address that stays silent would hold up the next one for all
+                // retransmissions of Sigma1. So once it has been silent for a
+                // moment, those go to the next address as well, and the handshake
+                // goes on with the one the peer answers from.
+                if let (TransportPreference::Mrp, Some(next)) = (transport, addrs.peek()) {
+                    exchange.set_fallback_peer(Address::Udp(*next));
+                }
+
                 match CaseInitiator::perform(
                     matter,
                     exchange,
@@ -285,6 +295,19 @@ async fn establish_case<M: ScHost, C: Crypto>(
                 .await
                 {
                     Ok(()) => {
+                        let answered_from = matter.with_sc_state(|state| {
+                            Ok::<_, Error>(
+                                state
+                                    .sessions
+                                    .get_for_node(fabric_idx, peer_node_id)
+                                    .map(|session| session.get_peer_addr()),
+                            )
+                        })?;
+
+                        if let Some(answered_from) = answered_from.filter(|addr| *addr != peer) {
+                            info!("CASE to {} was answered from {}", peer, answered_from);
+                        }
+
                         last_err = None;
                         break;
                     }

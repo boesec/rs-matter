@@ -86,6 +86,13 @@ const DEV_DET: BasicInfoConfig = BasicInfoConfig {
     ..TEST_DEV_DET
 };
 
+/// The retry intervals a node has when it advertises none
+const DEFAULT_INTERVALS_DEV_DET: BasicInfoConfig = BasicInfoConfig {
+    sai: Some(300),
+    sii: Some(500),
+    ..TEST_DEV_DET
+};
+
 /// The mDNS packets on the way to one node
 struct MdnsQueue {
     /// Where the packets come from
@@ -194,6 +201,26 @@ fn silent_announced_address_falls_back_to_the_sender() {
     );
 }
 
+/// With the retry intervals of the specification, the address the answer came
+/// from is tried while the announced one is still silent, not after its ten
+/// seconds of retransmissions.
+#[test]
+fn silent_announced_address_holds_up_the_sender_for_a_moment_only() {
+    let started = std::time::Instant::now();
+    let (result, sent_to) = connect_with(DEVICE_ON_LINK, &DEFAULT_INTERVALS_DEV_DET);
+    let took = started.elapsed();
+
+    result.unwrap();
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    assert_eq!(
+        sent_to,
+        [
+            udp(DEVICE_ON_LINK, MATTER_PORT, 0),
+            udp(DEVICE_LINK_LOCAL, MATTER_PORT, INTERFACE),
+        ]
+    );
+}
+
 /// An answer about a node on another link comes from a proxy, so its sender is not
 /// tried, and the attempt ends with the announced address.
 #[test]
@@ -207,12 +234,20 @@ fn sender_of_an_answer_for_another_link_is_not_tried() {
 /// Open an exchange with a device which announces `announced` only, and return
 /// how it ended and the addresses that were tried.
 fn connect(announced: Ipv6Addr) -> (Result<(), Error>, Vec<Address>) {
+    connect_with(announced, &DEV_DET)
+}
+
+/// As `connect`, for nodes with the retry intervals of `dev_det`.
+fn connect_with(
+    announced: Ipv6Addr,
+    dev_det: &BasicInfoConfig<'_>,
+) -> (Result<(), Error>, Vec<Address>) {
     init_env_logger();
 
     let crypto = test_only_crypto();
 
-    let device = Matter::new(&DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
-    let controller = Matter::new(&DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
+    let device = Matter::new(dev_det, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
+    let controller = Matter::new(dev_det, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
     let fab_idx = join_fabric(&crypto, &device, &controller);
 
     let (device_socket, controller_socket) = create_localhost_socket_pair();
