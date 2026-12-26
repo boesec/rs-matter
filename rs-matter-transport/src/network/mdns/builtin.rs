@@ -406,7 +406,7 @@ impl BuiltinMdns {
                 let (len, addr) = recv.recv_from(rx_buf).await?;
                 let packet = &rx_buf[..len];
 
-                if deposit(packet, host, ipv6_interface, &[node]) {
+                if deposit(packet, addr, host, ipv6_interface, &[node]) {
                     continue;
                 }
 
@@ -947,7 +947,7 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
                 let (len, addr) = recv.recv_from(rx_buf).await?;
                 let packet = &rx_buf[..len];
 
-                if deposit(packet, host, ipv6_interface, &deposit_nodes) {
+                if deposit(packet, addr, host, ipv6_interface, &deposit_nodes) {
                     continue;
                 }
 
@@ -1148,13 +1148,14 @@ where
     Ok(())
 }
 
-/// Deposit `packet` into the in-flight resolve and browse requests of `nodes`
+/// Deposit `packet`, which came from `from`, into the in-flight resolve and browse requests of `nodes`
 /// if it is a response, and return whether it is.
 ///
 /// Responses (QR=1) are answers to our own browse/resolve queries; queries
 /// (QR=0) are questions about our services to be responded to.
 fn deposit(
     packet: &[u8],
+    from: Address,
     host: &Host<'_>,
     ipv6_interface: Option<u32>,
     nodes: &[&dyn TransportHost],
@@ -1169,7 +1170,7 @@ fn deposit(
             Ok(Some(answer)) => {
                 for node in nodes {
                     node.transport()
-                        .try_deposit_mdns_resolve(&answer, host.ipv6);
+                        .try_deposit_mdns_resolve_from(&answer, host.ipv6, from.udp());
                     node.transport().try_deposit_mdns_browse(&answer);
                 }
             }

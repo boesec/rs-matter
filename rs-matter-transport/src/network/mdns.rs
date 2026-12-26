@@ -822,6 +822,12 @@ pub struct ResolvedNode {
     /// necessarily the reachable one, so the CASE initiator walks the list until
     /// a handshake completes - see [`MAX_RESOLVE_CANDIDATES`].
     pub addrs: Vec<SocketAddr, MAX_RESOLVE_CANDIDATES>,
+    /// The link-local address the answer was sent from, when the peer announced
+    /// no link-local address and the answer shows that the peer sent it itself.
+    ///
+    /// Only for a last attempt, after all of [`Self::addrs`], which it takes no
+    /// place of; see [`Self::candidates`].
+    pub sender: Option<SocketAddr>,
     /// Whether the peer advertised TCP server support (the `T` TXT key).
     pub tcp_capable: bool,
     /// Session Idle Interval (`SII`), milliseconds.
@@ -842,6 +848,12 @@ impl ResolvedNode {
     /// hand-constructed value.
     pub fn addr(&self) -> Option<SocketAddr> {
         self.addrs.first().copied()
+    }
+
+    /// The addresses to try, in this order: the announced ones, best-scored
+    /// first, and then the one the answer was sent from.
+    pub fn candidates(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.addrs.iter().copied().chain(self.sender)
     }
 
     /// The MRP parameters to seed a handshake with this peer.
@@ -991,7 +1003,48 @@ pub(crate) enum MdnsResolveState {
         sai: Option<u32>,
         sat: Option<u16>,
         long_idle: bool,
+        /// See [`ResolvedNode::sender`]. Not one of `addrs`, so that it neither
+        /// gets lost in a full list nor takes the place of an announced address.
+        sender: Option<SocketAddrV6>,
     },
+}
+
+/// The address an mDNS answer came `from`, with the `port` of the service, if
+/// it is worth a try for the node the answer is about.
+///
+/// A node may announce only an address it does not serve Matter on, while it
+/// answers from the one it does. But not every answer comes from the node: the
+/// DNS-SD proxy of a Thread border router or an mDNS reflector answers for nodes
+/// on other links. So this needs an announced address on this link, i.e. one that
+/// shares a prefix with `local_ipv6`: the nodes behind those have none.
+///
+/// Only link-local addresses count. They cannot come from outside of the link,
+/// and an IPv4 sender says nothing about the IPv6 addresses Matter uses.
+/// `scope_id` is the one to use if `from` has none.
+pub(crate) fn answer_sender(
+    from: SocketAddr,
+    port: u16,
+    scope_id: u32,
+    mut addrs: impl Iterator<Item = IpAddr>,
+    local_ipv6: &[Ipv6Addr],
+) -> Option<SocketAddrV6> {
+    let SocketAddr::V6(from) = from else {
+        return None;
+    };
+
+    if !from.ip().is_unicast_link_local() {
+        return None;
+    }
+
+    let on_link =
+        addrs.any(|addr| matches!(addr, IpAddr::V6(addr) if shares_prefix(&addr, local_ipv6)));
+
+    let scope_id = match from.scope_id() {
+        0 => scope_id,
+        scope_id => scope_id,
+    };
+
+    on_link.then(|| SocketAddrV6::new(*from.ip(), port, 0, scope_id))
 }
 
 /// How many ids one window of a
@@ -1382,6 +1435,7 @@ mod tests {
     fn peer_mrp_params_of_a_lit_icd_follow_its_active_interval() {
         let node = |sii, sai, long_idle| ResolvedNode {
             addrs: Vec::new(),
+            sender: None,
             tcp_capable: false,
             sii,
             sai,

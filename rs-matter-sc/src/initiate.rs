@@ -249,7 +249,8 @@ async fn establish_case<M: ScHost, C: Crypto>(
     // `(fabric_idx, peer_node_id)` is recorded in the stack.
     //
     // The candidates are walked in score order, because the best-scored address is not
-    // necessarily the reachable one.
+    // necessarily the reachable one. Last comes the address the answer was sent from,
+    // for a peer that is not reachable at any of the addresses it announced.
     // The peer's advertised TCP support is a veto, not a trigger: a caller
     // that asked for a large payload gets an error rather than a UDP session
     // that silently cannot carry it.
@@ -265,7 +266,7 @@ async fn establish_case<M: ScHost, C: Crypto>(
 
     let mut last_err = Some(Error::from(ErrorCode::NotFound));
 
-    for addr in resolved.addrs.iter().copied() {
+    for addr in resolved.candidates() {
         let peer = match transport {
             TransportPreference::Mrp => Address::Udp(addr),
             TransportPreference::LargePayload => Address::Tcp(addr),
