@@ -54,7 +54,7 @@ use crate::im::PROTO_ID_INTERACTION_MODEL;
 use crate::network::mdns::{
     merge_resolve_candidate, score_ip_address_on_link, BrowseIds, MdnsBrowse, MdnsBrowseMatch,
     MdnsBrowseQuery, MdnsBrowseState, MdnsRemoteService, MdnsResolveState, ResolvedAddr,
-    ResolvedNode, MAX_BROWSE_IDS, MAX_RESOLVE_CANDIDATES,
+    ResolvedNode, MAX_BROWSE_IDS, MAX_MDNS_RESOLVES, MAX_RESOLVE_CANDIDATES,
 };
 use crate::network::{MatterRemoteService, NetworkMulticast};
 use crate::sc::{sc_write, OpCode, SCStatusCodes, StatusReport, PROTO_ID_SECURE_CHANNEL};
@@ -62,7 +62,7 @@ use crate::tlv::TLVElement;
 #[cfg(feature = "groups")]
 use crate::utils::futures::select4;
 use crate::utils::futures::{select, select3, Coalesce, Either};
-use crate::utils::init::{init, Init};
+use crate::utils::init::{init, init_array_from_fn, Init};
 #[cfg(feature = "groups")]
 use crate::utils::ipv6::compute_group_multicast_addr;
 use crate::utils::storage::{pooled::Buffers, ParseBuf, Vec, WriteBuf};
@@ -196,11 +196,9 @@ pub struct Transport {
     exchange_dropped: Notification,
     /// A notification that the Matter mDNS services might have changed
     mdns_changed: Notification,
-    /// The single in-flight mDNS resolve rendezvous, shared between [`Transport::resolve`]
-    /// callers and the running mDNS responder.
-    // TODO: A small queue of resolves, so that one that times out does not hold up
-    // all the others.
-    mdns_resolve: MultiSignal<MdnsResolveState>,
+    /// The mDNS resolve rendezvous, shared between [`Transport::resolve`] callers
+    /// and the running mDNS responder: one slot per resolve in flight.
+    mdns_resolve: MultiSignal<[MdnsResolveState; MAX_MDNS_RESOLVES]>,
     /// The single in-flight mDNS browse rendezvous, shared between
     /// [`Transport::browse`] callers and the running mDNS responder.
     // TODO: A small queue of browses, as for the resolves.
@@ -260,7 +258,7 @@ impl Transport {
             group_addrs: IfMutex::new(Vec::new()),
             exchange_dropped: Notification::new(),
             mdns_changed: Notification::new(),
-            mdns_resolve: MultiSignal::new(MdnsResolveState::Idle),
+            mdns_resolve: MultiSignal::new([const { MdnsResolveState::Idle }; MAX_MDNS_RESOLVES]),
             mdns_browse: MultiSignal::new(MdnsBrowseState::Idle),
             mdns_responders: MultiSignal::new(0),
             case_setups: CaseSetups::new(),
@@ -286,7 +284,7 @@ impl Transport {
             group_addrs <- IfMutex::init(Vec::init()),
             exchange_dropped <- Notification::init(),
             mdns_changed <- Notification::init(),
-            mdns_resolve <- MultiSignal::init(MdnsResolveState::Idle),
+            mdns_resolve <- MultiSignal::init(init_array_from_fn(|_| MdnsResolveState::Idle)),
             mdns_browse <- MultiSignal::init(MdnsBrowseState::Idle),
             mdns_responders <- MultiSignal::init(0),
             case_setups <- CaseSetups::init(),
@@ -487,13 +485,14 @@ impl Transport {
 
     /// Resolve a Matter service instance's address over mDNS.
     ///
-    /// Places a single resolve request into the shared rendezvous and waits up
-    /// to `timeout_ms` for the running mDNS responder to fire the query and
-    /// deposit a service answer. Multiple concurrent callers serialize: each waits for
-    /// any in-flight resolve to finish before placing its own.
+    /// Places a resolve request into a free slot of the shared rendezvous and
+    /// waits up to `timeout_ms` for the running mDNS responder to fire the query
+    /// and deposit a service answer. Up to [`MAX_MDNS_RESOLVES`] callers resolve
+    /// at the same time, also the same service; further ones first wait for a
+    /// slot to become free, in no particular order.
     ///
     /// Returns [`ErrorCode::NotFound`] if no service answer arrives within the timeout.
-    /// If this future is dropped before completing, the rendezvous is reset so
+    /// If this future is dropped before completing, its slot is freed so
     /// other callers can proceed.
     ///
     /// Requires a registered mDNS responder (see [`Self::mdns_responder`]). As
@@ -509,17 +508,19 @@ impl Transport {
             return Err(ErrorCode::NotFound.into());
         }
 
-        // 1. Serialize with other resolvers and place the request.
-        self.mdns_resolve
-            .wait(|state| {
-                if matches!(state, MdnsResolveState::Idle) {
-                    *state = MdnsResolveState::Requested {
-                        service: service.clone(),
-                    };
-                    Some(())
-                } else {
-                    None
-                }
+        // 1. Place the request into a free slot, waiting for one if all are taken.
+        let slot = self
+            .mdns_resolve
+            .wait(|slots| {
+                let slot = slots
+                    .iter()
+                    .position(|state| matches!(state, MdnsResolveState::Idle))?;
+
+                slots[slot] = MdnsResolveState::Requested {
+                    service: service.clone(),
+                };
+
+                Some(slot)
             })
             .await;
 
@@ -529,10 +530,11 @@ impl Transport {
         // 2. Ensure the slot is released however this future ends.
         let _guard = MdnsResolveGuard {
             signal: &self.mdns_resolve,
+            slot,
         };
 
         // 3. Wait for the responder to deposit our answer, or time out.
-        let mut wait = pin!(self.mdns_resolve.wait(|state| match state {
+        let mut wait = pin!(self.mdns_resolve.wait(|slots| match &slots[slot] {
             MdnsResolveState::Resolved {
                 addrs,
                 port,
@@ -541,6 +543,7 @@ impl Transport {
                 sai,
                 sat,
                 long_idle,
+                ..
             } => {
                 let mut node = ResolvedNode {
                     addrs: Vec::new(),
@@ -617,20 +620,38 @@ impl Transport {
             .await
     }
 
-    /// Whether an operational resolve is currently in flight.
+    /// Whether any resolve is currently in flight.
     ///
     /// Used by mDNS implementations to poll-drive their resolve
-    /// loop only while a request is outstanding.
+    /// loop only while a request is outstanding. One that serves several
+    /// requests at the same time asks for each with
+    /// [`Self::mdns_resolve_in_flight_for`].
     #[allow(dead_code)]
     pub fn mdns_resolve_in_flight(&self) -> bool {
-        self.mdns_resolve
-            .modify(|state| (false, matches!(state, MdnsResolveState::InFlight { .. })))
+        self.mdns_resolve.access(|slots| {
+            slots
+                .iter()
+                .any(|state| matches!(state, MdnsResolveState::InFlight { .. }))
+        })
     }
 
-    /// Deposit a discovered [`MdnsRemoteService`] against an in-flight resolve
-    /// request, transitioning it to `Resolved` if the answer's instance name
-    /// matches. Best-effort: a non-matching, address-less, or absent request is
-    /// a no-op.
+    /// Whether a resolve of `service` is currently in flight.
+    ///
+    /// Used by mDNS implementations which serve several of the requests they
+    /// take with [`MdnsResponder::wait_resolve_request`] at the same time, to
+    /// poll-drive the resolve loop of each only while it is outstanding.
+    pub fn mdns_resolve_in_flight_for(&self, service: &MatterRemoteService) -> bool {
+        self.mdns_resolve.access(|slots| {
+            slots.iter().any(|state| {
+                matches!(state, MdnsResolveState::InFlight { service: in_flight } if in_flight == service)
+            })
+        })
+    }
+
+    /// Deposit a discovered [`MdnsRemoteService`] against the in-flight resolve
+    /// requests, transitioning each one whose service the answer's instance name
+    /// matches to `Resolved`. Best-effort: a non-matching, address-less, or
+    /// absent request is a no-op.
     ///
     /// The single resolve-deposit entry point shared by the builtin parser, the
     /// OS-backed responders, and any third-party responder - all hand it an
@@ -668,72 +689,78 @@ impl Transport {
             })
         };
 
-        self.mdns_resolve.modify(|state| match state {
-            MdnsResolveState::InFlight { service }
-                if service.matches_instance(&answer.instance_name) =>
-            {
-                let mut addrs = Vec::new();
+        self.mdns_resolve.modify(|slots| {
+            let mut changed = false;
 
-                for candidate in candidates() {
-                    merge_resolve_candidate(&mut addrs, candidate);
+            for state in slots.iter_mut() {
+                match state {
+                    MdnsResolveState::InFlight { service }
+                        if service.matches_instance(&answer.instance_name) =>
+                    {
+                        let mut addrs = Vec::new();
+
+                        for candidate in candidates() {
+                            merge_resolve_candidate(&mut addrs, candidate);
+                        }
+
+                        if addrs.is_empty() {
+                            // An address-less answer (e.g. a PTR-only record) leaves the
+                            // request in flight for a later, complete one.
+                            continue;
+                        }
+
+                        *state = MdnsResolveState::Resolved {
+                            service: service.clone(),
+                            addrs,
+                            port,
+                            tcp_capable,
+                            sii,
+                            sai,
+                            sat,
+                            long_idle,
+                        };
+
+                        changed = true;
+                    }
+                    // Already resolved but not yet consumed: merge the new addresses
+                    // into the ranked list, so a backend that surfaces one address per
+                    // callback (zeroconf, Avahi) still ends up with alternatives to fall
+                    // back to, and a later IPv6 deposit still outranks an earlier IPv4 one.
+                    //
+                    // Preserve any session params already resolved: a per-address deposit
+                    // may carry no TXT (e.g. zeroconf's `ServiceDiscovery.txt` is
+                    // optional and can arrive only on a different callback than the
+                    // address), in which case `sii`/`sai`/`sat` are `None` here and would
+                    // otherwise clobber the good values from the earlier deposit.
+                    MdnsResolveState::Resolved {
+                        service,
+                        addrs,
+                        tcp_capable: cur_tcp,
+                        sii: cur_sii,
+                        sai: cur_sai,
+                        sat: cur_sat,
+                        long_idle: cur_long_idle,
+                        ..
+                    } if service.matches_instance(&answer.instance_name) => {
+                        // A later deposit may be the one carrying the TXT (some backends
+                        // surface addresses and TXT on separate callbacks), so an
+                        // advertised capability is latched, never cleared.
+                        *cur_tcp |= tcp_capable;
+                        *cur_long_idle |= long_idle;
+
+                        for candidate in candidates() {
+                            changed |= merge_resolve_candidate(addrs, candidate);
+                        }
+
+                        *cur_sii = cur_sii.or(sii);
+                        *cur_sai = cur_sai.or(sai);
+                        *cur_sat = cur_sat.or(sat);
+                    }
+                    _ => {}
                 }
-
-                if addrs.is_empty() {
-                    // An address-less answer (e.g. a PTR-only record) leaves the
-                    // request in flight for a later, complete one.
-                    return (false, ());
-                }
-
-                *state = MdnsResolveState::Resolved {
-                    addrs,
-                    port,
-                    tcp_capable,
-                    sii,
-                    sai,
-                    sat,
-                    long_idle,
-                };
-                (true, ())
             }
-            // Already resolved (same in-flight target — the rendezvous is
-            // single-slot) but not yet consumed: merge the new addresses into the
-            // ranked list, so a backend that surfaces one address per callback
-            // (zeroconf, Avahi) still ends up with alternatives to fall back to,
-            // and a later IPv6 deposit still outranks an earlier IPv4 one.
-            //
-            // Preserve any session params already resolved: a per-address deposit
-            // may carry no TXT (e.g. zeroconf's `ServiceDiscovery.txt` is
-            // optional and can arrive only on a different callback than the
-            // address), in which case `sii`/`sai`/`sat` are `None` here and would
-            // otherwise clobber the good values from the earlier deposit.
-            MdnsResolveState::Resolved {
-                addrs,
-                tcp_capable: cur_tcp,
-                sii: cur_sii,
-                sai: cur_sai,
-                sat: cur_sat,
-                long_idle: cur_long_idle,
-                ..
-            } => {
-                let mut changed = false;
 
-                // A later deposit may be the one carrying the TXT (some backends
-                // surface addresses and TXT on separate callbacks), so an
-                // advertised capability is latched, never cleared.
-                *cur_tcp |= tcp_capable;
-                *cur_long_idle |= long_idle;
-
-                for candidate in candidates() {
-                    changed |= merge_resolve_candidate(addrs, candidate);
-                }
-
-                *cur_sii = cur_sii.or(sii);
-                *cur_sai = cur_sai.or(sai);
-                *cur_sat = cur_sat.or(sat);
-
-                (changed, ())
-            }
-            _ => (false, ()),
+            (changed, ())
         });
     }
 
@@ -1165,19 +1192,27 @@ impl MdnsResponder<'_> {
     /// Await the next pending mDNS resolve request, marking it in flight.
     ///
     /// Deposit the answers via [`Transport::try_deposit_mdns_resolve`] while
-    /// [`Transport::mdns_resolve_in_flight`].
+    /// [`Transport::mdns_resolve_in_flight_for`] the service.
+    ///
+    /// Up to [`MAX_MDNS_RESOLVES`] requests are pending or in flight at the same
+    /// time, each with its timeout running: do not let one that gets no answer
+    /// hold up taking and serving the next ones.
     pub async fn wait_resolve_request(&self) -> MatterRemoteService {
         self.transport
             .mdns_resolve
-            .wait(|state| match state {
-                MdnsResolveState::Requested { service } => {
+            .wait(|slots| {
+                slots.iter_mut().find_map(|state| {
+                    let MdnsResolveState::Requested { service } = state else {
+                        return None;
+                    };
+
                     let service = service.clone();
                     *state = MdnsResolveState::InFlight {
                         service: service.clone(),
                     };
+
                     Some(service)
-                }
-                _ => None,
+                })
             })
             .await
     }
@@ -1222,15 +1257,19 @@ impl Drop for MdnsResponder<'_> {
 
         // Hand back what is in flight: nobody may be serving it any more. When
         // another responder is, it just takes it again.
-        transport.mdns_resolve.modify(|state| {
-            let MdnsResolveState::InFlight { service } = state else {
-                return (false, ());
-            };
+        transport.mdns_resolve.modify(|slots| {
+            let mut changed = false;
 
-            let service = service.clone();
-            *state = MdnsResolveState::Requested { service };
+            for state in slots.iter_mut() {
+                if let MdnsResolveState::InFlight { service } = state {
+                    let service = service.clone();
+                    *state = MdnsResolveState::Requested { service };
 
-            (true, ())
+                    changed = true;
+                }
+            }
+
+            (changed, ())
         });
 
         transport.mdns_browse.modify(|state| {
@@ -1250,25 +1289,22 @@ impl Drop for MdnsResponder<'_> {
     }
 }
 
-/// Resets the mDNS resolve rendezvous to `Idle` on drop, waking the resolvers
-/// waiting for it.
+/// Resets its slot of the mDNS resolve rendezvous to `Idle` on drop, waking the
+/// resolvers waiting for one.
 ///
 /// This guarantees that a [`Transport::resolve`] future, whether it is answered,
-/// times out or is dropped, does not leave the single-slot rendezvous occupied
-/// for other callers.
+/// times out or is dropped, does not leave its slot occupied for other callers.
 struct MdnsResolveGuard<'a> {
-    signal: &'a MultiSignal<MdnsResolveState>,
+    signal: &'a MultiSignal<[MdnsResolveState; MAX_MDNS_RESOLVES]>,
+    slot: usize,
 }
 
 impl Drop for MdnsResolveGuard<'_> {
     fn drop(&mut self) {
-        self.signal.modify(|state| {
-            if matches!(state, MdnsResolveState::Idle) {
-                (false, ())
-            } else {
-                *state = MdnsResolveState::Idle;
-                (true, ())
-            }
+        self.signal.modify(|slots| {
+            slots[self.slot] = MdnsResolveState::Idle;
+
+            (true, ())
         });
     }
 }
@@ -3557,11 +3593,16 @@ mod resolve_tests {
     use crate::Transport;
     use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
+    use core::pin::pin;
+
     use futures_lite::future::{block_on, yield_now, zip};
 
     use crate::error::ErrorCode;
-    use crate::network::mdns::{DottedName, MdnsRemoteService, MAX_RESOLVE_CANDIDATES};
+    use crate::network::mdns::{
+        DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES, MAX_RESOLVE_CANDIDATES,
+    };
     use crate::network::MatterRemoteService;
+    use crate::utils::futures::{join_array, select, Either};
     use crate::utils::storage::String;
     use crate::utils::timers::{with_timeout, Duration, Timer};
     use crate::MdnsResponder;
@@ -3573,7 +3614,7 @@ mod resolve_tests {
         }
     }
 
-    /// A resolver and the responder rendezvous on the single in-flight slot: the
+    /// A resolver and the responder rendezvous on a slot: the
     /// responder picks up the request and deposits an answer, which the resolver
     /// returns as the resolved `Address`.
     #[test]
@@ -3924,6 +3965,315 @@ mod resolve_tests {
 
         first.unwrap();
         second.unwrap();
+    }
+
+    /// The operational service of node `node_id`.
+    fn node_service(node_id: u64) -> MatterRemoteService {
+        MatterRemoteService::Operational {
+            compressed_fabric_id: 0x1122,
+            node_id,
+        }
+    }
+
+    /// The address which the tests deposit for node `node_id`.
+    fn node_addr(node_id: u64) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 1, node_id as u8))
+    }
+
+    /// Deposit an answer for `service` with the address `addr`.
+    fn deposit_addr(transport: &Transport, service: &MatterRemoteService, addr: IpAddr) {
+        let mut name = String::<128>::new();
+        service.instance_name(&mut name);
+
+        transport.try_deposit_mdns_resolve(
+            &MdnsRemoteService {
+                instance_name: DottedName(name.as_str()),
+                port: Some(1234),
+                addrs: [addr].into_iter(),
+                txt: core::iter::empty::<(&str, &str)>(),
+                scope_id: 0,
+            },
+            &[],
+        );
+    }
+
+    /// As many resolves as there are slots are in flight at the same time. The
+    /// next one waits for a slot, and gets the first one that an answer frees.
+    #[test]
+    fn resolves_are_in_flight_at_the_same_time() {
+        let transport = Transport::new(None);
+        let responder = transport.mdns_responder();
+
+        block_on(with_timeout(Duration::from_secs(2), async {
+            let resolvers = join_array(core::array::from_fn::<_, { MAX_MDNS_RESOLVES + 1 }, _>(
+                |node| transport.resolve(node_service(node as u64), 5_000),
+            ));
+
+            let responder = async {
+                for node in 0..MAX_MDNS_RESOLVES {
+                    let service = responder.wait_resolve_request().await;
+
+                    assert_eq!(service, node_service(node as u64));
+                    assert!(transport.mdns_resolve_in_flight_for(&service));
+                }
+
+                // All slots are taken
+                let last = node_service(MAX_MDNS_RESOLVES as u64);
+
+                let next = responder.wait_resolve_request();
+                assert!(with_timeout(Duration::from_millis(50), next).await.is_err());
+                assert!(!transport.mdns_resolve_in_flight_for(&last));
+
+                deposit(&transport, &node_service(0));
+
+                assert_eq!(responder.wait_resolve_request().await, last);
+                assert!(!transport.mdns_resolve_in_flight_for(&node_service(0)));
+
+                for node in 1..=MAX_MDNS_RESOLVES {
+                    deposit(&transport, &node_service(node as u64));
+                }
+            };
+
+            let (resolved, ()) = zip(resolvers, responder).await;
+
+            for node in resolved {
+                node.unwrap();
+            }
+        }))
+        .unwrap();
+
+        assert!(!transport.mdns_resolve_in_flight());
+    }
+
+    /// Nodes which do not answer hold up nobody as long as a slot is free: the
+    /// resolve placed after them gets its answer long before they time out.
+    #[test]
+    fn absent_nodes_do_not_hold_up_a_free_slot() {
+        let transport = Transport::new(None);
+        let responder = transport.mdns_responder();
+
+        let present = node_service(MAX_MDNS_RESOLVES as u64);
+
+        block_on(async {
+            // Polled first, so they take all slots but one
+            let absent = pin!(async {
+                let _ = join_array(core::array::from_fn::<_, { MAX_MDNS_RESOLVES - 1 }, _>(
+                    |node| transport.resolve(node_service(node as u64), 5_000),
+                ))
+                .await;
+
+                // They time out long after this test, and are none with one slot
+                core::future::pending::<()>().await
+            });
+
+            let resolver = pin!(async {
+                let resolver = transport.resolve(present.clone(), 5_000);
+
+                let responder = async {
+                    // Nobody answers the requests of the absent nodes, which come first
+                    while responder.wait_resolve_request().await != present {}
+
+                    deposit(&transport, &present);
+                };
+
+                let (node, ()) = zip(resolver, responder).await;
+                node
+            });
+
+            match select(absent, with_timeout(Duration::from_secs(1), resolver)).await {
+                Either::First(()) => unreachable!(),
+                Either::Second(node) => node.expect("Held up by the absent nodes").unwrap(),
+            };
+        });
+    }
+
+    /// With more absent nodes than slots, the wait grows with the timeout once
+    /// for every `MAX_MDNS_RESOLVES` of them, not once for each: resolves which
+    /// time out free their slot for those waiting, and none of them starves.
+    #[test]
+    fn absent_nodes_time_out_side_by_side() {
+        const ABSENT: usize = 3 * MAX_MDNS_RESOLVES;
+        const TIMEOUT_MS: u32 = 200;
+
+        let transport = Transport::new(None);
+        let responder = transport.mdns_responder();
+
+        let present = node_service(ABSENT as u64);
+
+        let started = std::time::Instant::now();
+
+        let (absent, node) = block_on(async {
+            let absent = join_array(core::array::from_fn::<_, ABSENT, _>(|node| {
+                transport.resolve(node_service(node as u64), TIMEOUT_MS)
+            }));
+
+            // Placed last, so it waits for a slot with the absent nodes
+            let resolver = transport.resolve(present.clone(), TIMEOUT_MS);
+
+            let responder = async {
+                loop {
+                    if responder.wait_resolve_request().await == present {
+                        deposit(&transport, &present);
+                        break;
+                    }
+                }
+            };
+
+            let ((absent, node), ()) = zip(zip(absent, resolver), responder).await;
+            (absent, node)
+        });
+
+        let elapsed = started.elapsed();
+
+        for result in absent {
+            assert!(matches!(result.unwrap_err().code(), ErrorCode::NotFound));
+        }
+
+        node.unwrap();
+
+        // One timeout for every round of resolves that fills the slots, and one to spare
+        let rounds = (ABSENT + 1).div_ceil(MAX_MDNS_RESOLVES) as u32;
+        let limit = std::time::Duration::from_millis(((rounds + 1) * TIMEOUT_MS) as u64);
+
+        assert!(elapsed < limit, "Took {elapsed:?} for {rounds} rounds");
+    }
+
+    /// Resolves which are dropped free their slots, whether a responder has
+    /// taken their requests or not.
+    #[test]
+    fn dropped_resolves_free_their_slots() {
+        let transport = Transport::new(None);
+        let responder = transport.mdns_responder();
+
+        block_on(with_timeout(Duration::from_secs(2), async {
+            for taken in [false, true] {
+                {
+                    let mut resolvers =
+                        pin!(join_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(
+                            |node| transport.resolve(node_service(node as u64), 5_000)
+                        )));
+
+                    let take = async {
+                        if taken {
+                            for _ in 0..MAX_MDNS_RESOLVES {
+                                responder.wait_resolve_request().await;
+                            }
+                        } else {
+                            // Let the resolvers place their requests
+                            yield_now().await;
+                        }
+                    };
+
+                    match select(&mut resolvers, take).await {
+                        Either::First(_) => panic!("Resolved without an answer"),
+                        Either::Second(()) => (),
+                    }
+
+                    assert_eq!(transport.mdns_resolve_in_flight(), taken);
+                }
+
+                assert!(!transport.mdns_resolve_in_flight());
+
+                // All slots are free again
+                let resolvers =
+                    join_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|node| {
+                        transport.resolve(node_service(100 + node as u64), 5_000)
+                    }));
+
+                let responder = async {
+                    for node in 0..MAX_MDNS_RESOLVES {
+                        answer(&transport, &responder, &node_service(100 + node as u64)).await;
+                    }
+                };
+
+                let (resolved, ()) = zip(resolvers, responder).await;
+
+                for node in resolved {
+                    node.unwrap();
+                }
+            }
+        }))
+        .unwrap();
+    }
+
+    /// One answer reaches every resolver of its node.
+    #[test]
+    fn answer_reaches_all_resolvers_of_its_node() {
+        let transport = Transport::new(None);
+        let service = op_service();
+
+        let responder = transport.mdns_responder();
+
+        let resolved = block_on(with_timeout(Duration::from_secs(2), async {
+            let resolvers = join_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|_| {
+                transport.resolve(service.clone(), 5_000)
+            }));
+
+            let responder = async {
+                for _ in 0..MAX_MDNS_RESOLVES {
+                    assert_eq!(responder.wait_resolve_request().await, service);
+                }
+
+                deposit(&transport, &service);
+            };
+
+            let (resolved, ()) = zip(resolvers, responder).await;
+            resolved
+        }))
+        .unwrap();
+
+        for node in resolved {
+            assert_eq!(
+                node.unwrap().addr(),
+                Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                    1234
+                ))
+            );
+        }
+    }
+
+    /// An answer reaches only the resolvers of its node: neither a resolve still
+    /// in flight takes the answer for another node, nor one that has its answer
+    /// already, and whose resolver did not run yet, the addresses of another node.
+    #[test]
+    fn answer_reaches_only_the_resolvers_of_its_node() {
+        let transport = Transport::new(None);
+        let responder = transport.mdns_responder();
+
+        let stranger = node_service(200);
+
+        let resolved = block_on(with_timeout(Duration::from_secs(2), async {
+            let resolvers = join_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|node| {
+                transport.resolve(node_service(node as u64), 5_000)
+            }));
+
+            let responder = async {
+                for _ in 0..MAX_MDNS_RESOLVES {
+                    responder.wait_resolve_request().await;
+                }
+
+                // All deposits run back-to-back without an await in between, so
+                // they land before any resolver is polled again.
+                deposit_addr(&transport, &stranger, node_addr(200));
+
+                for node in (0..MAX_MDNS_RESOLVES as u64).rev() {
+                    deposit_addr(&transport, &node_service(node), node_addr(node));
+                    deposit_addr(&transport, &stranger, node_addr(200));
+                }
+            };
+
+            let (resolved, ()) = zip(resolvers, responder).await;
+            resolved
+        }))
+        .unwrap();
+
+        for (node, resolved) in resolved.into_iter().enumerate() {
+            assert_eq!(
+                resolved.unwrap().addrs.as_slice(),
+                &[SocketAddr::new(node_addr(node as u64), 1234)]
+            );
+        }
     }
 
     /// Dropping the last responder wakes a waiter for there being none.

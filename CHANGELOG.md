@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* New: several mDNS resolves at the same time, with the features `max-mdns-resolves-2` to `max-mdns-resolves-32`. A node which does not answer then holds one slot for the 5 seconds of its timeout, rather than holding up all other resolves, e.g. those of a controller that reconnects to many nodes. The default stays one resolve at a time; each further slot takes 152 bytes of `Matter`
+  * The built-in, Avahi, systemd-resolved, zeroconf and astro-dnssd responders serve as many requests at the same time as there are slots. An mDNS responder outside of rs-matter which serves one request at a time works as before without these features. With them it should serve them at the same time too, as the timeout of a request also runs while it waits for the responder; `Transport::mdns_resolve_in_flight_for` tells whether a given service is still being resolved
+  * The built-in responder sends the queries of the resolves requested during its random delay right behind each other, rather than each after a delay of its own
+  * Fix: an answer for another node which arrived right after the answer for the node being resolved added its addresses to the result
+  * `Transport`, and with it `Matter`, grows by 24 bytes
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

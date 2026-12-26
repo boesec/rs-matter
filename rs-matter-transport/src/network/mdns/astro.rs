@@ -26,9 +26,9 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::error::{Error, ErrorCode};
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES};
 use crate::network::MatterLocalService;
-use crate::utils::futures::{select3, Coalesce};
+use crate::utils::futures::{select3, select_array, Coalesce};
 use crate::utils::storage;
 use crate::utils::timers::Timer;
 use crate::MdnsResponder;
@@ -69,7 +69,14 @@ impl AstroMdns {
     pub async fn run(&mut self, node: &dyn TransportHost) -> Result<(), Error> {
         let responder = node.transport().mdns_responder();
         let mut respond = core::pin::pin!(self.run_respond(node));
-        let mut resolve = core::pin::pin!(Self::run_resolve(node, &responder));
+        // Serve as many resolve requests at the same time as the transport places
+        let mut resolve = core::pin::pin!(async {
+            select_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|_| {
+                Self::run_resolve(node, &responder)
+            }))
+            .await
+            .0
+        });
         let mut browse = core::pin::pin!(Self::run_browse(node, &responder));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -121,7 +128,7 @@ impl AstroMdns {
                     ErrorCode::MdnsError
                 })?;
 
-            while node.transport().mdns_resolve_in_flight() {
+            while node.transport().mdns_resolve_in_flight_for(&service) {
                 match browser.recv_timeout(Duration::ZERO) {
                     Ok(svc) if svc.name == label => {
                         // Collect *all* resolved addresses; the transport picks

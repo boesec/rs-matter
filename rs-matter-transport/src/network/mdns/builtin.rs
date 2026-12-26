@@ -23,6 +23,7 @@
 use core::future::{pending, Future};
 use core::net::IpAddr;
 use core::pin::pin;
+use core::task::Poll;
 
 use domain::base::Message;
 
@@ -35,7 +36,7 @@ use crate::network::mdns::{MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR, M
 use crate::network::{
     Address, Ipv4Addr, NetworkReceive, NetworkSend, SocketAddr, SocketAddrV4, SocketAddrV6,
 };
-use crate::utils::futures::{select, select4, select_array, Coalesce, Either};
+use crate::utils::futures::{poll_once, select, select4, select_array, Coalesce, Either};
 use crate::utils::init::{init, init_array_from_fn, Init};
 use crate::utils::storage::pooled::Buffers;
 use crate::utils::storage::{String, Vec};
@@ -200,17 +201,31 @@ impl BuiltinMdns {
         S: NetworkSend,
         C: Crypto,
     {
+        // Whether a query went out before, after its delay
+        let mut sent = false;
+
         loop {
-            let service = responder.wait_resolve_request().await;
+            // The requests placed while a query was delayed and sent go out right
+            // behind it, so that the delay is one for all of them, not one for each.
+            let service = match sent.then(|| poll_once(responder.wait_resolve_request())) {
+                Some(Poll::Ready(service)) => service,
+                _ => {
+                    let service = responder.wait_resolve_request().await;
+
+                    // A small random delay before sending, as per spec (collision avoidance).
+                    rand_delay(crypto)?.await;
+
+                    service
+                }
+            };
+
+            sent = true;
 
             // Compose the instance name straight from labels (a tiny buffer for
             // the variable hex label; the rest are static `&str`s) - no full-name
             // buffer + re-parse.
             let mut label = String::<33>::new();
             let name = NameSlice::new(service.query_name_labels(&mut label));
-
-            // A small random delay before sending, as per spec (collision avoidance).
-            rand_delay(crypto)?.await;
 
             let mut send_guard = send.lock().await;
             let send = &mut send_guard.0;
@@ -698,8 +713,9 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
         S: NetworkSend,
         C: Crypto,
     {
-        loop {
-            let ((service, node), _) = select_array(core::array::from_fn::<_, N, _>(|index| {
+        // The next resolve request of any node
+        let request = || {
+            select_array(core::array::from_fn::<_, N, _>(|index| {
                 let slot = nodes[index].zip(responders[index].as_ref());
 
                 async move {
@@ -709,16 +725,33 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
                     }
                 }
             }))
-            .await;
+        };
+
+        // Whether a query went out before, after its delay
+        let mut sent = false;
+
+        loop {
+            // The requests placed while a query was delayed and sent go out right
+            // behind it, so that the delay is one for all of them, not one for each.
+            let ((service, node), _) = match sent.then(|| poll_once(request())) {
+                Some(Poll::Ready(request)) => request,
+                _ => {
+                    let request = request().await;
+
+                    // A small random delay before sending, as per spec (collision avoidance).
+                    rand_delay(crypto)?.await;
+
+                    request
+                }
+            };
+
+            sent = true;
 
             // Compose the instance name straight from labels (a tiny buffer for
             // the variable hex label; the rest are static `&str`s) - no full-name
             // buffer + re-parse.
             let mut label = String::<33>::new();
             let name = NameSlice::new(service.query_name_labels(&mut label));
-
-            // A small random delay before sending, as per spec (collision avoidance).
-            rand_delay(crypto)?.await;
 
             let mut send_guard = send.lock().await;
             let send = &mut send_guard.0;
@@ -1304,6 +1337,7 @@ fn rand_delay<C: Crypto>(crypto: &C) -> Result<Timer, Error> {
 mod tests {
     extern crate std;
 
+    use core::future::pending;
     use core::pin::pin;
 
     use domain::base::Message;
@@ -1316,13 +1350,13 @@ mod tests {
     use crate::crypto::test_only_crypto;
     use crate::error::Error;
     use crate::fabric::Fabrics;
-    use crate::network::mdns::MDNS_PORT;
+    use crate::network::mdns::{MAX_MDNS_RESOLVES, MDNS_PORT};
     use crate::network::{
         Address, Ipv4Addr, MatterLocalService, NetworkReceive, NetworkSend, SocketAddr,
         SocketAddrV4,
     };
     use crate::session::Sessions;
-    use crate::utils::futures::{block_on, select, select3, Either, Either3};
+    use crate::utils::futures::{block_on, join_array, select, select3, Either, Either3};
     use crate::utils::sync::blocking::Mutex;
     use crate::utils::sync::Notification;
     use crate::utils::timers::{with_timeout, Duration, Timer};
@@ -1569,6 +1603,77 @@ mod tests {
             match select(&mut run_2, took_over).await {
                 Either::First(result) => panic!("The responder quit: {result:?}"),
                 Either::Second(()) => (),
+            }
+        });
+    }
+
+    /// Nodes which do not answer do not hold up the resolve of one that does, as
+    /// long as there is a slot for it.
+    #[test]
+    fn absent_nodes_do_not_hold_up_a_resolve() {
+        let nodes = [TestNode::new(1, 5540), TestNode::new(2, 5541)];
+        let net = Loopback::new();
+        let mdns = SharedBuiltinMdns::<2>::new();
+
+        let host = Host {
+            hostname: "TESTHOST",
+            ip: HOST_IPV4,
+            ipv6: &[],
+        };
+
+        block_on(async {
+            let run_1 = pin!(mdns.run(
+                &net,
+                &net,
+                &host,
+                Some(HOST_IPV4),
+                None,
+                &nodes[0],
+                test_only_crypto(),
+            ));
+            let run_2 = pin!(mdns.run(
+                &net,
+                &net,
+                &host,
+                Some(HOST_IPV4),
+                None,
+                &nodes[1],
+                test_only_crypto(),
+            ));
+
+            let test = pin!(async {
+                // Polled first, so they take all slots but one, each for the 5 s
+                // of `Transport::RESOLVE_TIMEOUT_MS`
+                let absent = pin!(async {
+                    let _ = join_array(core::array::from_fn::<_, { MAX_MDNS_RESOLVES - 1 }, _>(
+                        |index| {
+                            nodes[0]
+                                .transport()
+                                .resolve_commissionable_addrs(100 + index as u64)
+                        },
+                    ))
+                    .await;
+
+                    // They are none with one slot
+                    pending::<()>().await
+                });
+
+                let present = pin!(with_timeout(
+                    Duration::from_secs(2),
+                    assert_resolves(&nodes[0], &nodes[1])
+                ));
+
+                match select(absent, present).await {
+                    Either::First(()) => panic!("The absent nodes timed out first"),
+                    Either::Second(resolved) => resolved.expect("Held up by the absent nodes"),
+                }
+            });
+
+            match select3(run_1, run_2, test).await {
+                Either3::First(result) | Either3::Second(result) => {
+                    panic!("A responder quit: {result:?}")
+                }
+                Either3::Third(()) => (),
             }
         });
     }

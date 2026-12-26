@@ -159,6 +159,10 @@ jobs:
           cargo test --features async-io,large-buffers-4096 --test im_tests --test bdx --test diag_logs
           cargo test -p rs-matter-transport --lib --features large-buffers-4096
 
+      - name: Test - mDNS resolves
+        if: matrix.features == 'os' && matrix.crypto-backend == 'rustcrypto'
+        run: cargo test -p rs-matter-transport --lib --features max-mdns-resolves-4
+
       - name: Examples - WebRTC Camera
         if: matrix.features == 'os' && matrix.crypto-backend == 'rustcrypto'
         run: cargo build --no-default-features --features ${{matrix.crypto-backend}},${{matrix.features}},log,zbus,webrtc

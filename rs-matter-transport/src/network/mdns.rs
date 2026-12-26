@@ -960,12 +960,45 @@ pub(crate) fn merge_resolve_candidate(
     true
 }
 
-/// The state of the single in-flight mDNS resolve "rendezvous" shared between
-/// `Transport::resolve` callers and the running mDNS
-/// responder.
+cfg_if! {
+    if #[cfg(feature = "max-mdns-resolves-32")] {
+        /// How many mDNS resolves can be in flight at the same time. Further ones
+        /// wait for a slot, which a resolve without an answer holds for its whole
+        /// timeout. Configurable via the `max-mdns-resolves-*` features.
+        pub const MAX_MDNS_RESOLVES: usize = 32;
+    } else if #[cfg(feature = "max-mdns-resolves-16")] {
+        /// How many mDNS resolves can be in flight at the same time. Further ones
+        /// wait for a slot, which a resolve without an answer holds for its whole
+        /// timeout. Configurable via the `max-mdns-resolves-*` features.
+        pub const MAX_MDNS_RESOLVES: usize = 16;
+    } else if #[cfg(feature = "max-mdns-resolves-8")] {
+        /// How many mDNS resolves can be in flight at the same time. Further ones
+        /// wait for a slot, which a resolve without an answer holds for its whole
+        /// timeout. Configurable via the `max-mdns-resolves-*` features.
+        pub const MAX_MDNS_RESOLVES: usize = 8;
+    } else if #[cfg(feature = "max-mdns-resolves-4")] {
+        /// How many mDNS resolves can be in flight at the same time. Further ones
+        /// wait for a slot, which a resolve without an answer holds for its whole
+        /// timeout. Configurable via the `max-mdns-resolves-*` features.
+        pub const MAX_MDNS_RESOLVES: usize = 4;
+    } else if #[cfg(feature = "max-mdns-resolves-2")] {
+        /// How many mDNS resolves can be in flight at the same time. Further ones
+        /// wait for a slot, which a resolve without an answer holds for its whole
+        /// timeout. Configurable via the `max-mdns-resolves-*` features.
+        pub const MAX_MDNS_RESOLVES: usize = 2;
+    } else { // Default (`max-mdns-resolves-1`)
+        /// How many mDNS resolves can be in flight at the same time. Further ones
+        /// wait for a slot, which a resolve without an answer holds for its whole
+        /// timeout. Configurable via the `max-mdns-resolves-*` features.
+        pub const MAX_MDNS_RESOLVES: usize = 1;
+    }
+}
+
+/// The state of one slot of the mDNS resolve "rendezvous" shared between
+/// `Transport::resolve` callers and the running mDNS responder.
 ///
-/// At most one resolve is in flight at a time; callers serialize on the `Idle`
-/// state. See `Matter::resolve` for the protocol.
+/// There are [`MAX_MDNS_RESOLVES`] slots, each for one resolve; callers wait for
+/// an `Idle` one. See `Transport::resolve` for the protocol.
 #[derive(Debug, Clone)]
 pub(crate) enum MdnsResolveState {
     /// No resolve in progress; a caller may place a request.
@@ -975,10 +1008,9 @@ pub(crate) enum MdnsResolveState {
     /// The responder picked up the request and sent the query; awaiting an answer.
     InFlight { service: MatterRemoteService },
     /// The responder deposited the resolved addresses + MRP/session params.
-    ///
-    /// No `service` is carried: the rendezvous is single-slot, so the only waiter
-    /// that can observe this is the one whose request the responder resolved.
     Resolved {
+        /// What was resolved, so that further deposits for it find the slot.
+        service: MatterRemoteService,
         /// The candidate addresses, best-scored first and never empty. Further
         /// deposits for the same in-flight target merge into this list, so a
         /// backend that surfaces one address per callback (Avahi, zeroconf)

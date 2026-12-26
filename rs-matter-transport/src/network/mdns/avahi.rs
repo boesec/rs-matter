@@ -32,9 +32,9 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 use zbus::{Connection, Proxy};
 
 use crate::error::Error;
-use crate::network::mdns::{DottedName, MdnsRemoteService};
+use crate::network::mdns::{DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES};
 use crate::network::MatterLocalService;
-use crate::utils::futures::{select, select3, Coalesce, Either, Either3};
+use crate::utils::futures::{select, select3, select_array, Coalesce, Either, Either3};
 use crate::utils::storage;
 use crate::utils::timers::{Duration, Timer};
 use crate::utils::zbus_proxies::avahi::entry_group::EntryGroupProxy;
@@ -209,7 +209,14 @@ impl AvahiMdns {
 
         let responder = node.transport().mdns_responder();
         let mut respond = pin!(self.run_respond(node));
-        let mut resolve = pin!(Self::run_resolve(node, &responder, &connection));
+        // Serve as many resolve requests at the same time as the transport places
+        let mut resolve = pin!(async {
+            select_array(core::array::from_fn::<_, MAX_MDNS_RESOLVES, _>(|_| {
+                Self::run_resolve(node, &responder, &connection)
+            }))
+            .await
+            .0
+        });
         let mut browse = pin!(Self::run_browse(node, &responder, &connection));
 
         select3(&mut respond, &mut resolve, &mut browse)
@@ -302,7 +309,7 @@ impl AvahiMdns {
             });
             items.queue_during(browser.start()).await?;
 
-            while node.transport().mdns_resolve_in_flight() {
+            while node.transport().mdns_resolve_in_flight_for(&service) {
                 let tick = Timer::after(Duration::from_millis(BROWSE_POLL_INTERVAL_MS));
 
                 let signal = match select(items.next(), tick).await {
