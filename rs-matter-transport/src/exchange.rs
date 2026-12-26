@@ -33,7 +33,7 @@ use crate::utils::storage::{Vec, WriteBuf};
 use crate::utils::timers::{Duration, Instant, Timer};
 use crate::{Transport, TransportHost, TxPayloadState};
 
-use super::mrp::ReliableMessage;
+use super::mrp::{self, ReliableMessage};
 use super::network;
 use super::network::mdns::MAX_RESOLVE_CANDIDATES;
 use super::packet::PacketHdr;
@@ -303,17 +303,28 @@ impl ExchangeId {
     /// retransmission is pending.
     pub(crate) fn retrans_at(&self, transport: &Transport) -> Result<Option<Instant>, Error> {
         let now = Instant::now();
+        let peer_answer_ms = mrp::peer_answer_timeout_ms(transport.sai());
 
         self.with_sessions(transport, |sessions| {
             let own_active_poll_ms = sessions.icd_fast_poll_ms;
 
             let sess = self.session(sessions);
             let jitter_rand = sess.jitter_rand(now);
+
             let exch = self.exch(sess);
 
-            Ok(exch
-                .retrans_delay_ms(jitter_rand, own_active_poll_ms)
-                .map(|delay| unwrap!(now.checked_add(Duration::from_millis(delay)))))
+            let delay = exch.retrans_delay_ms(jitter_rand, own_active_poll_ms, peer_answer_ms);
+
+            if exch.mrp.awaits_late_answer() {
+                // Not an error yet, but worth a line: it tells a slow peer from
+                // a lost one when the exchange fails after all
+                info!(
+                    "Exchange {}: Not acknowledged by the peer; waiting for its answer",
+                    self.display(sess)
+                );
+            }
+
+            Ok(delay.map(|delay| unwrap!(now.checked_add(Duration::from_millis(delay)))))
         })
     }
 
@@ -508,11 +519,27 @@ impl ExchangeState {
             .pre_send(tx_plain, tx_proto, msg_ctr, retry_interval_ms)
     }
 
-    pub fn retrans_delay_ms(&mut self, jitter_rand: u8, own_active_poll_ms: u32) -> Option<u64> {
-        self.mrp
-            .retrans
-            .as_ref()
-            .map(|retrans| retrans.delay_ms(jitter_rand, own_active_poll_ms))
+    /// How long to wait for the peer to acknowledge the last message sent on this
+    /// exchange, if a retransmission is pending: until the message is due to be
+    /// retransmitted, or - once its retransmissions have run out and the peer's
+    /// answer is waited for (see
+    /// [`RetransEntry::await_late_answer`](crate::mrp::RetransEntry::await_late_answer))
+    /// - `peer_answer_ms` longer, until the sender gives up.
+    pub fn retrans_delay_ms(
+        &mut self,
+        jitter_rand: u8,
+        own_active_poll_ms: u32,
+        peer_answer_ms: u64,
+    ) -> Option<u64> {
+        self.mrp.retrans.as_ref().map(|retrans| {
+            let delay = retrans.delay_ms(jitter_rand, own_active_poll_ms);
+
+            if retrans.awaits_late_answer() {
+                delay + peer_answer_ms
+            } else {
+                delay
+            }
+        })
     }
 }
 
@@ -1476,6 +1503,27 @@ impl<'a> Exchange<'a> {
         Timer::after(Duration::from_millis(FLUSH_DELAY_MS)).await;
 
         Ok(())
+    }
+
+    /// Announce that the peer answers the next reliable message sent on this exchange
+    /// with a message of its own, which the caller is going to receive.
+    ///
+    /// If that message is not the first one of the exchange and the peer acknowledges
+    /// none of its transmissions, it is then not given up when the retransmissions have
+    /// run out: the peer was there a moment ago, so it is taken to be busy, and gets the
+    /// time to answer that it would have had after an acknowledgement. Its answer
+    /// acknowledges the message. Only when that time is over as well, sending fails with
+    /// `TxTimeout`.
+    ///
+    /// Without the announcement, and for the first message of an exchange in any case,
+    /// sending fails as soon as the retransmissions have run out.
+    pub fn expect_answer(&mut self) -> Result<(), Error> {
+        self.id.with_sessions(self.transport, |sessions| {
+            let sess = self.id.session(sessions);
+            self.id.exch(sess).mrp.expect_answer();
+
+            Ok(())
+        })
     }
 
     /// Utility for sending a message on this exchange that automatically handles all re-transmission logic

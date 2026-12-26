@@ -2201,6 +2201,13 @@ where
 
         self.sent = true;
 
+        if !matches!(state, ReportDataChunkState::Done) || !suppress_last_resp {
+            // The peer answers with a status response. One that is busy with what
+            // was reported - a subscriber at the end of a large report - may not
+            // even acknowledge until it does (see `Exchange::expect_answer`).
+            self.invoker.exchange().expect_answer()?;
+        }
+
         self.invoker
             .exchange()
             .send(OpCode::ReportData, wb.as_slice())
