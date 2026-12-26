@@ -713,10 +713,16 @@ impl<const N: usize> Subscriptions<N> {
     ///
     /// Each subscription is written under its own key
     /// (`PERSISTENT_SUBSCRIPTIONS_START + slot`) so that no single value grows
-    /// beyond one subscribe request, and any keys past the current table length
-    /// are removed. Rewriting the full range keeps the on-disk set an exact
-    /// mirror of the live table without a per-subscription slot allocator;
-    /// subscriptions change rarely, so the write amplification is negligible.
+    /// beyond one subscribe request, and the keys of all other slots are removed.
+    /// Rewriting the full range keeps the on-disk set an exact mirror of the live
+    /// table; subscriptions change rarely, so the write amplification is
+    /// negligible.
+    ///
+    /// A subscription gets its slot when it is first persisted, and keeps it. So
+    /// the record of one being reported on in the background, which is not in the
+    /// table and whose request is in use by the report, stays as it is: it is
+    /// still a subscription of this node. If the report ends it, the caller
+    /// persists the table once more.
     ///
     /// Persistence is best-effort and spec-optional: a subscription whose record does
     /// not fit in `buf` is simply skipped (logged), not treated as an error.
@@ -733,13 +739,28 @@ impl<const N: usize> Subscriptions<N> {
         let () = Self::SLOTS_FIT;
 
         self.with(buffers, |state, buffers| {
-            for (slot, (sub, rx)) in state
-                .subscriptions
+            // The slots whose records stay
+            let mut used = [false; N];
+
+            let reporting = state
+                .reporting
                 .iter()
-                .zip(buffers.iter())
-                .take(N)
-                .enumerate()
-            {
+                .filter(|reporting| reporting.cancelled.is_none())
+                .map(|reporting| &reporting.sub);
+
+            for sub in Iterator::chain(state.subscriptions.iter(), reporting) {
+                if let Some(slot) = sub.slot {
+                    used[slot as usize] = true;
+                }
+            }
+
+            for (sub, rx) in state.subscriptions.iter_mut().zip(buffers.iter()) {
+                let slot = match sub.slot {
+                    Some(slot) => slot as usize,
+                    // There is a free one: no more than `N` subscriptions have a slot
+                    None => unwrap!(used.iter().position(|used| !used)),
+                };
+
                 let key = PERSISTENT_SUBSCRIPTIONS_START + slot as u16;
 
                 let record = PersistedSubscription {
@@ -767,10 +788,13 @@ impl<const N: usize> Subscriptions<N> {
                 let len = wb.get_tail();
                 let (data, scratch) = buf.split_at_mut(len);
                 kv.store(key, data, scratch)?;
+
+                sub.slot = Some(slot as u16);
+                used[slot] = true;
             }
 
-            // Drop the tail keys that a now-shorter table no longer occupies.
-            for slot in state.subscriptions.len()..N {
+            // Drop the records of the subscriptions which are gone.
+            for (slot, _) in used.iter().enumerate().filter(|(_, used)| !**used) {
                 let key = PERSISTENT_SUBSCRIPTIONS_START + slot as u16;
                 kv.remove(key, buf)?;
             }
@@ -818,9 +842,8 @@ impl<const N: usize> Subscriptions<N> {
                 Ok::<_, PersistError>(PersistedSubscription::from_tlv(&TLVElement::new(data))?)
             }) {
                 Ok(Some(record)) => record,
-                // The range is contiguous: the first empty slot ends the set.
-                Ok(None) => break,
-                Err(_) => continue,
+                // A free slot; the ones after it may be in use
+                Ok(None) | Err(_) => continue,
             };
 
             match max_int_secs(record.subscribe_req.0) {
@@ -871,6 +894,9 @@ impl<const N: usize> Subscriptions<N> {
                     // Leaving `reported_at` at the `Instant::MAX` priming sentinel
                     // (rather than stamping it with `now`) is what marks it un-primed.
                     rctx.next_reported_at = Instant::MAX;
+                    // Its record is there already, so it has its slot from the start:
+                    // its first report may be under way when the table is persisted.
+                    unwrap!(rctx.subscription.as_mut()).slot = Some(slot as u16);
                     rctx.set_keep();
                     info!(
                         "Resumed persisted subscription {:?}",
@@ -1052,6 +1078,8 @@ impl<const N: usize> SubscriptionsInner<N> {
             // advance this via `update_max_seen_event_number` once the
             // priming report has consumed the events.
             max_seen_event_number: 0,
+            #[cfg(feature = "persistent-subscriptions")]
+            slot: None,
         };
 
         // With a full list the change IDs of this subscription are not protected
@@ -1349,6 +1377,10 @@ pub struct Subscription {
     max_seen_attr_change_id: u64,
     /// The largest event number this subscription has already reported on. Events with a larger event number represent pending events the subscription still needs to emit.
     max_seen_event_number: u64,
+    /// The slot of the persisted record of this subscription, or `None` while it has none
+    /// (see [`Subscriptions::persist_all`]).
+    #[cfg(feature = "persistent-subscriptions")]
+    slot: Option<u16>,
 }
 
 impl Subscription {
@@ -5466,6 +5498,143 @@ mod tests {
                 assert_eq!(s.subscriptions.len(), 1);
                 assert_eq!(s.subscriptions[0].ids.peer_node_id, 102);
             });
+        }
+
+        /// The peers of the persisted subscriptions, sorted, as a reboot finds them.
+        fn resumed_peers(kv: &mut MemKv, now: Instant) -> std::vec::Vec<u64> {
+            let subs: Subscriptions<4> = Subscriptions::new();
+            let subs_bufs: SubscriptionsBuffers<4> = SubscriptionsBuffers::new();
+
+            let mut buf = [0u8; 512];
+            subs.load_persist(&subs_bufs, kv, &mut buf, now, 0, granted(60))
+                .unwrap();
+
+            subs.state.lock(|s| {
+                let mut peers: std::vec::Vec<_> = s
+                    .subscriptions
+                    .iter()
+                    .map(|sub| sub.ids.peer_node_id)
+                    .collect();
+                peers.sort();
+                peers
+            })
+        }
+
+        /// A subscription being reported on is not in the table. Its record stays all the
+        /// same when the table is persisted meanwhile, because another subscription came or
+        /// went: the node may be stopped before the report ends, and nothing persists the
+        /// table again when the report ends well.
+        #[test]
+        fn persist_keeps_the_subscription_being_reported_on() {
+            let mut kv = MemKv::default();
+            let mut buf = [0u8; 512];
+            let now = Instant::now();
+
+            let subs: Subscriptions<4> = Subscriptions::new();
+            let subs_bufs: SubscriptionsBuffers<4> = SubscriptionsBuffers::new();
+
+            for (peer, req) in [(100, 1), (101, 2), (102, 3)] {
+                add_sub_with_req(&subs, &subs_bufs, now, 1, peer, 0, 60, &[req]);
+            }
+            subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+
+            // The report of the first one is under way
+            let due = now + Duration::from_secs(40);
+            let mut rctx = subs
+                .report(due, 0, KeepAlive::Default, false, &subs_bufs)
+                .unwrap();
+            assert_eq!(rctx.subscription().ids().peer_node_id, 100);
+
+            // Another one goes
+            assert!(subs.remove(&subs_bufs, |sub| {
+                (sub.ids().peer_node_id == 101).then_some("gone")
+            }));
+            subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+            assert_eq!(resumed_peers(&mut kv, now), [100, 102]);
+
+            // Two more come: one takes the free slot, the other a new one
+            for (peer, req) in [(103, 4), (104, 5)] {
+                add_sub_with_req(&subs, &subs_bufs, due, 2, peer, 0, 60, &[req]);
+                subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+            }
+            assert_eq!(resumed_peers(&mut kv, now), [100, 102, 103, 104]);
+
+            // The report ends well
+            rctx.set_keep();
+            drop(rctx);
+            assert_eq!(resumed_peers(&mut kv, now), [100, 102, 103, 104]);
+            subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+            assert_eq!(resumed_peers(&mut kv, now), [100, 102, 103, 104]);
+        }
+
+        /// The same for a resumed subscription, whose first report is under way when the
+        /// table is persisted for the first time.
+        #[test]
+        fn persist_keeps_a_resumed_subscription_being_reported_on() {
+            let mut kv = MemKv::default();
+            let mut buf = [0u8; 512];
+            let now = Instant::now();
+
+            {
+                let subs: Subscriptions<4> = Subscriptions::new();
+                let subs_bufs: SubscriptionsBuffers<4> = SubscriptionsBuffers::new();
+
+                add_sub_with_req(&subs, &subs_bufs, now, 1, 100, 0, 60, &[1]);
+                add_sub_with_req(&subs, &subs_bufs, now, 1, 101, 0, 60, &[2]);
+                subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+            }
+
+            let subs: Subscriptions<4> = Subscriptions::new();
+            let subs_bufs: SubscriptionsBuffers<4> = SubscriptionsBuffers::new();
+            subs.load_persist(&subs_bufs, &mut kv, &mut buf, now, 0, granted(60))
+                .unwrap();
+
+            let rctx = subs
+                .report(now, 0, KeepAlive::Default, false, &subs_bufs)
+                .unwrap();
+            let peer = rctx.subscription().ids().peer_node_id;
+
+            subs.remove(&subs_bufs, |sub| {
+                (sub.ids().peer_node_id != peer).then_some("gone")
+            });
+            subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+            assert_eq!(resumed_peers(&mut kv, now), [peer]);
+        }
+
+        /// The record of a subscription being reported on goes once the subscription does:
+        /// removed while the report is under way, or because the report failed.
+        #[test]
+        fn persist_drops_the_subscription_that_a_report_ends() {
+            for remove in [true, false] {
+                let mut kv = MemKv::default();
+                let mut buf = [0u8; 512];
+                let now = Instant::now();
+
+                let subs: Subscriptions<4> = Subscriptions::new();
+                let subs_bufs: SubscriptionsBuffers<4> = SubscriptionsBuffers::new();
+
+                add_sub_with_req(&subs, &subs_bufs, now, 1, 100, 0, 60, &[1]);
+                add_sub_with_req(&subs, &subs_bufs, now, 1, 101, 0, 60, &[2]);
+                subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+
+                let due = now + Duration::from_secs(40);
+                let rctx = subs
+                    .report(due, 0, KeepAlive::Default, false, &subs_bufs)
+                    .unwrap();
+                assert_eq!(rctx.subscription().ids().peer_node_id, 100);
+
+                if remove {
+                    assert!(subs.remove(&subs_bufs, |sub| {
+                        (sub.ids().peer_node_id == 100).then_some("fabric removed")
+                    }));
+                } else {
+                    // Not kept
+                    drop(rctx);
+                }
+
+                subs.persist_all(&subs_bufs, &mut kv, &mut buf).unwrap();
+                assert_eq!(resumed_peers(&mut kv, now), [101]);
+            }
         }
 
         /// A resumed subscription keeps the ID the subscriber knows it by - every
