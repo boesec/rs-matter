@@ -34,7 +34,7 @@ use crate::utils::storage::Vec;
 #[cfg(feature = "persistent-subscriptions")]
 use crate::utils::storage::WriteBuf;
 use crate::utils::sync::blocking::Mutex;
-use crate::utils::sync::Notification;
+use crate::utils::sync::{MultiNotification, Notification};
 use crate::utils::timers::{Duration, Instant};
 use crate::{AttrId, ClusterId, EndptId, EventId, EventNumber, NodeId, SubscribeReq};
 
@@ -123,7 +123,7 @@ pub struct Subscriptions<const N: usize = DEFAULT_MAX_SUBSCRIPTIONS> {
     /// Signalled when the subscriber of the subscription being reported on in the
     /// background replaces it (see [`Self::replace`]).
     /// Single waiter: the reporter.
-    report_replaced: Notification,
+    report_replaced: MultiNotification,
 }
 
 impl<const N: usize> Subscriptions<N> {
@@ -135,7 +135,7 @@ impl<const N: usize> Subscriptions<N> {
             buffers: PooledBuffers::new(),
             notification: Notification::new(),
             report_failed: Notification::new(),
-            report_replaced: Notification::new(),
+            report_replaced: MultiNotification::new(),
         }
     }
 
@@ -146,7 +146,7 @@ impl<const N: usize> Subscriptions<N> {
             buffers <- PooledBuffers::init(),
             notification <- Notification::init(),
             report_failed <- Notification::init(),
-            report_replaced <- Notification::init(),
+            report_replaced <- MultiNotification::init(),
         })
     }
 
@@ -462,20 +462,20 @@ impl<const N: usize> Subscriptions<N> {
                 removed = true;
             }
 
-            // Consider the in-flight subscription (if any). It is not in
-            // `state.subscriptions`; only a snapshot clone lives in
-            // `state.reporting`. If the predicate matches and we have not
+            // Consider the in-flight subscriptions (if any). They are not in
+            // `state.subscriptions`; only a snapshot clone of each lives in
+            // `state.reporting`. If the predicate matches one and we have not
             // already flagged it for cancellation, request that
             // `report_complete` drop it.
-            if state.reporting_cancelled.is_none() {
-                if let Some(sub) = state.reporting.as_ref() {
-                    if let Some(reason) = f(sub) {
+            for reporting in &mut state.reporting {
+                if reporting.cancelled.is_none() {
+                    if let Some(reason) = f(&reporting.sub) {
                         info!(
                             "Marked in-flight subscription {:?} for removal, reason: {}",
-                            sub.ids(),
+                            reporting.sub.ids(),
                             reason
                         );
-                        state.reporting_cancelled = Some(reason);
+                        reporting.cancelled = Some(reason);
                         removed = true;
                     }
                 }
@@ -515,9 +515,13 @@ impl<const N: usize> Subscriptions<N> {
         });
 
         let in_flight = self.state.lock(|state| {
-            let in_flight = state.reporting.as_ref().is_some_and(replaced);
-            if in_flight {
-                state.reporting_replaced_on = Some(session_id);
+            let mut in_flight = false;
+
+            for reporting in &mut state.reporting {
+                if replaced(&reporting.sub) {
+                    reporting.replaced_on = Some(session_id);
+                    in_flight = true;
+                }
             }
 
             in_flight
@@ -528,15 +532,18 @@ impl<const N: usize> Subscriptions<N> {
         }
     }
 
-    /// Wait until the subscriber of the subscription being reported on in the background
-    /// replaces it over a session other than the one with ID `session_id`, which the
-    /// report goes over (see [`Self::replace`]).
-    pub(crate) async fn wait_report_replaced(&self, session_id: u32) {
+    /// Wait until the subscriber of the subscription with ID `id`, which is being
+    /// reported on in the background, replaces it over a session other than the one
+    /// with ID `session_id`, which the report goes over (see [`Self::replace`]).
+    pub(crate) async fn wait_report_replaced(&self, id: u32, session_id: u32) {
         loop {
             let replaced = self.state.lock(|state| {
-                state
-                    .reporting_replaced_on
-                    .is_some_and(|replaced_on| replaced_on != session_id)
+                state.reporting.iter().any(|reporting| {
+                    reporting.sub.ids.id == id
+                        && reporting
+                            .replaced_on
+                            .is_some_and(|replaced_on| replaced_on != session_id)
+                })
             });
 
             if replaced {
@@ -892,6 +899,22 @@ impl<const N: usize> Default for Subscriptions<N> {
     }
 }
 
+/// A subscription being reported on in the background.
+struct Reporting {
+    /// A frozen clone of the subscription, captured at `report()` time;
+    /// mutations made by its `ReportContext` (e.g. to
+    /// `max_seen_event_number`) are NOT visible here.
+    sub: Subscription,
+    /// Set by `Subscriptions::remove` when its predicate matched the
+    /// subscription. Consumed by `report_complete`, which then drops the
+    /// subscription (and decrements `subscriptions_count`) regardless of the
+    /// `keep` flag on the `ReportContext`.
+    cancelled: Option<&'static str>,
+    /// Set by `Subscriptions::replace` when the subscriber replaced the
+    /// subscription, to the ID of the session it did so over.
+    replaced_on: Option<u32>,
+}
+
 /// The inner state of `Subscriptions`, protected by a mutex.
 /// See `Subscriptions` for the public API and invariants.
 struct SubscriptionsInner<const N: usize> {
@@ -909,22 +932,13 @@ struct SubscriptionsInner<const N: usize> {
     subscriptions: Vec<Subscription, N>,
     /// The changed attributes that subscriptions are consulting to decide whether and what they need to report.
     changed_attrs: ChangedAttrs,
-    /// Snapshot of the subscription currently being reported on (i.e. the
-    /// one that has been `swap_remove`d into a `ReportContext`). `None` when
-    /// no report is in flight. This is a frozen clone captured at `report()`
-    /// time; mutations made by `ReportContext` (e.g. to
-    /// `max_seen_event_number`) are NOT visible here. The slot exists so
-    /// that `Subscriptions::remove` can still observe and cancel an
-    /// in-flight subscription.
-    reporting: Option<Subscription>,
-    /// Set by `Subscriptions::remove` when its predicate matched
-    /// `reporting`. Consumed by `report_complete`, which then drops the
-    /// subscription (and decrements `subscriptions_count`) regardless of the
-    /// `keep` flag on the `ReportContext`.
-    reporting_cancelled: Option<&'static str>,
-    /// Set by `Subscriptions::replace` when its subscriber replaced `reporting`,
-    /// to the ID of the session it did so over. Cleared by `report_complete`.
-    reporting_replaced_on: Option<u32>,
+    /// The subscriptions currently being reported on in the background (i.e.
+    /// the ones that have been `swap_remove`d into a `ReportContext` by
+    /// `report`), several if several reporters run side by side. Empty when no
+    /// report is in flight. The slots exist so that `Subscriptions::remove` and
+    /// `Subscriptions::replace` can still observe and cancel an in-flight
+    /// subscription.
+    reporting: Vec<Reporting, N>,
 }
 
 impl<const N: usize> SubscriptionsInner<N> {
@@ -936,9 +950,7 @@ impl<const N: usize> SubscriptionsInner<N> {
             subscriptions_count: 0,
             subscriptions: Vec::new(),
             changed_attrs: ChangedAttrs::new(),
-            reporting: None,
-            reporting_cancelled: None,
-            reporting_replaced_on: None,
+            reporting: Vec::new(),
         }
     }
 
@@ -949,24 +961,24 @@ impl<const N: usize> SubscriptionsInner<N> {
             subscriptions_count: 0,
             subscriptions <- Vec::init(),
             changed_attrs <- ChangedAttrs::init(),
-            reporting: None,
-            reporting_cancelled: None,
-            reporting_replaced_on: None,
+            reporting <- Vec::init(),
         })
     }
 
     fn clear(&mut self) {
         self.subscriptions.clear();
         self.subscriptions_count = 0;
-        // If a report is in flight, make sure `report_complete` drops it
-        // rather than pushing it back into an otherwise-empty table.
-        if self.reporting.is_some() {
-            self.reporting_cancelled = Some("subscriptions cleared");
-            // The in-flight subscription is still counted in
-            // `subscriptions_count` until `report_complete` runs; restore
-            // that so the decrement there balances.
-            self.subscriptions_count = 1;
+        // If reports are in flight, make sure `report_complete` drops their
+        // subscriptions rather than pushing them back into an otherwise-empty
+        // table.
+        for reporting in &mut self.reporting {
+            reporting.cancelled = Some("subscriptions cleared");
         }
+
+        // The in-flight subscriptions are still counted in
+        // `subscriptions_count` until `report_complete` runs; restore
+        // that so the decrements there balance.
+        self.subscriptions_count = self.reporting.len();
     }
 
     /// Add a subscription with the given parameters.
@@ -1038,7 +1050,7 @@ impl<const N: usize> SubscriptionsInner<N> {
     /// has at least two more than `fab_idx`. Otherwise it would only move the
     /// shortage to that fabric, and the new subscription is rejected.
     ///
-    /// The subscription being reported on in the background does not give way, as
+    /// A subscription being reported on in the background does not give way, as
     /// its buffer is in use, but it counts for its fabric.
     fn evict<'a>(
         &mut self,
@@ -1047,11 +1059,12 @@ impl<const N: usize> SubscriptionsInner<N> {
     ) -> Option<PooledBuffer<'a, SubscriptionBuffer, N>> {
         let reporting = self
             .reporting
-            .as_ref()
-            .filter(|_| self.reporting_cancelled.is_none());
+            .iter()
+            .filter(|reporting| reporting.cancelled.is_none())
+            .map(|reporting| &reporting.sub);
 
         let count = |fab_idx| {
-            Iterator::chain(self.subscriptions.iter(), reporting)
+            Iterator::chain(self.subscriptions.iter(), reporting.clone())
                 .filter(|sub| sub.ids.fab_idx == fab_idx)
                 .count()
         };
@@ -1101,13 +1114,6 @@ impl<const N: usize> SubscriptionsInner<N> {
         all: bool,
         buffers: &mut SubscriptionsBuffersInner<'a, N>,
     ) -> Option<(Subscription, PooledBuffer<'a, SubscriptionBuffer, N>)> {
-        // `reporting` must be vacant: callers only start a new report after
-        // the previous `ReportContext` has been dropped (which clears the
-        // slot via `report_complete`).
-        debug_assert!(self.reporting.is_none());
-        debug_assert!(self.reporting_cancelled.is_none());
-        debug_assert!(self.reporting_replaced_on.is_none());
-
         if let Some(index) =
             self.find_reportable(now, event_numbers_watermark, keep_alive, all, buffers)
         {
@@ -1118,8 +1124,16 @@ impl<const N: usize> SubscriptionsInner<N> {
 
             // Leave a snapshot clone behind so that `Subscriptions::remove`
             // can still match and cancel this subscription while the report
-            // is in flight.
-            self.reporting = Some(sub.clone());
+            // is in flight. There is room: the subscriptions in flight are
+            // never more than all subscriptions.
+            unwrap!(self
+                .reporting
+                .push(Reporting {
+                    sub: sub.clone(),
+                    cancelled: None,
+                    replaced_on: None,
+                })
+                .map_err(|_| ()));
 
             Some((sub, buf))
         } else {
@@ -1134,20 +1148,14 @@ impl<const N: usize> SubscriptionsInner<N> {
         buffers: &mut SubscriptionsBuffersInner<'a, N>,
         keep: bool,
     ) {
-        // Only the background report that owns this slot may clear it or
-        // consume its cancellation. Another subscription's priming report
-        // can complete while that background report is still in flight.
-        let cancelled = if self
+        // Only the background report that owns a slot may clear it and
+        // consume its cancellation. A priming report has none, and can
+        // complete while background reports are still in flight.
+        let cancelled = self
             .reporting
-            .as_ref()
-            .is_some_and(|reporting| reporting.ids.id == sub.ids.id)
-        {
-            self.reporting = None;
-            self.reporting_replaced_on = None;
-            self.reporting_cancelled.take()
-        } else {
-            None
-        };
+            .iter()
+            .position(|reporting| reporting.sub.ids.id == sub.ids.id)
+            .and_then(|index| self.reporting.swap_remove(index).cancelled);
 
         if let Some(reason) = cancelled {
             info!(
@@ -4323,8 +4331,7 @@ mod tests {
         subs.state.lock(|s| {
             assert_eq!(s.subscriptions_count, 0);
             assert!(s.subscriptions.is_empty());
-            assert!(s.reporting.is_none());
-            assert!(s.reporting_cancelled.is_none());
+            assert!(s.reporting.is_empty());
         });
 
         // Slot is free: a new sub can be added.
@@ -4360,10 +4367,10 @@ mod tests {
 
             subs.state.lock(|s| {
                 assert_eq!(
-                    s.reporting.as_ref().map(|sub| sub.ids().id),
+                    s.reporting.first().map(|reporting| reporting.sub.ids().id),
                     Some(reporting_id)
                 );
-                assert!(s.reporting_cancelled.is_none());
+                assert!(s.reporting[0].cancelled.is_none());
                 assert_eq!(s.subscriptions_count, 1 + usize::from(keep_priming));
             });
             assert!(subs.remove(&subs_bufs, |sub| {
@@ -4373,8 +4380,7 @@ mod tests {
             drop(report);
 
             subs.state.lock(|s| {
-                assert!(s.reporting.is_none());
-                assert!(s.reporting_cancelled.is_none());
+                assert!(s.reporting.is_empty());
                 assert_eq!(s.subscriptions_count, usize::from(keep_priming));
                 assert_eq!(s.subscriptions.len(), usize::from(keep_priming));
                 assert!(s
@@ -4420,9 +4426,9 @@ mod tests {
             drop(priming);
 
             subs.state.lock(|s| {
-                assert_eq!(s.reporting_cancelled, Some("subscription replaced"));
+                assert_eq!(s.reporting[0].cancelled, Some("subscription replaced"));
                 assert_eq!(
-                    s.reporting.as_ref().map(|sub| sub.ids().id),
+                    s.reporting.first().map(|reporting| reporting.sub.ids().id),
                     Some(reporting_id)
                 );
                 assert_eq!(s.subscriptions_count, 1 + usize::from(keep_priming));
@@ -4437,8 +4443,7 @@ mod tests {
             report.set_keep_retry();
             drop(report);
             subs.state.lock(|s| {
-                assert!(s.reporting.is_none());
-                assert!(s.reporting_cancelled.is_none());
+                assert!(s.reporting.is_empty());
                 assert_eq!(s.subscriptions_count, usize::from(keep_priming));
                 assert_eq!(s.subscriptions.len(), usize::from(keep_priming));
                 assert!(s
@@ -4493,15 +4498,14 @@ mod tests {
         subs.state.lock(|s| {
             assert_eq!(s.subscriptions_count, 1);
             assert_eq!(s.subscriptions.len(), 1);
-            assert!(s.reporting.is_none());
-            assert!(s.reporting_cancelled.is_none());
+            assert!(s.reporting.is_empty());
         });
     }
 
-    /// Whether `wait_report_replaced(session_id)` is ready.
-    fn report_replaced<const N: usize>(subs: &Subscriptions<N>, session_id: u32) -> bool {
+    /// Whether `wait_report_replaced(id, session_id)` is ready.
+    fn report_replaced<const N: usize>(subs: &Subscriptions<N>, id: u32, session_id: u32) -> bool {
         futures_lite::future::block_on(futures_lite::future::poll_once(core::pin::pin!(
-            subs.wait_report_replaced(session_id)
+            subs.wait_report_replaced(id, session_id)
         )))
         .is_some()
     }
@@ -4522,24 +4526,23 @@ mod tests {
 
         let mut rctx = unwrap!(subs.report(later, 0, KeepAlive::Default, false, &subs_bufs));
         assert_eq!(rctx.subscription().ids().peer_node_id, 100);
+        let id = rctx.subscription().ids().id;
 
         // Another subscriber
         subs.replace(&subs_bufs, fab(1), 101, 7);
-        assert!(!report_replaced(&subs, 5));
+        assert!(!report_replaced(&subs, id, 5));
         assert_eq!(ids_of(&subs, 1), []);
 
         subs.replace(&subs_bufs, fab(1), 100, 7);
-        assert!(report_replaced(&subs, 5));
-        assert!(!report_replaced(&subs, 7));
+        assert!(report_replaced(&subs, id, 5));
+        assert!(!report_replaced(&subs, id, 7));
 
         rctx.set_keep();
         drop(rctx);
 
         subs.state.lock(|s| {
             assert_eq!(s.subscriptions_count, 0);
-            assert!(s.reporting.is_none());
-            assert!(s.reporting_cancelled.is_none());
-            assert!(s.reporting_replaced_on.is_none());
+            assert!(s.reporting.is_empty());
         });
 
         // A report that completed before the reporter saw it was replaced does not
@@ -4548,8 +4551,87 @@ mod tests {
         subs.notify_attr_changed(1, 2, 3);
 
         let rctx = unwrap!(subs.report(later, 0, KeepAlive::Default, false, &subs_bufs));
-        assert!(!report_replaced(&subs, 5));
+        let id = rctx.subscription().ids().id;
+        assert!(!report_replaced(&subs, id, 5));
         drop(rctx);
+    }
+
+    /// Several subscriptions are reported on side by side: each report in flight
+    /// is cancelled, replaced and completed on its own.
+    #[test]
+    fn reports_in_flight_side_by_side_are_told_apart() {
+        let subs: Subscriptions<3> = Subscriptions::new();
+        let subs_bufs: SubscriptionsBuffers<3> = SubscriptionsBuffers::new();
+
+        let now = Instant::now();
+        add_sub(&subs, &subs_bufs, now, 1, 100, 1, 60).set_keep();
+        add_sub(&subs, &subs_bufs, now, 1, 101, 1, 60).set_keep();
+        add_sub(&subs, &subs_bufs, now, 2, 102, 1, 60).set_keep();
+
+        subs.notify_attr_changed(1, 2, 3);
+        let later = now + Duration::from_secs(2);
+
+        let mut first = unwrap!(subs.report(later, 0, KeepAlive::Default, false, &subs_bufs));
+        let mut second = unwrap!(subs.report(later, 0, KeepAlive::Default, false, &subs_bufs));
+        let mut third = unwrap!(subs.report(later, 0, KeepAlive::Default, false, &subs_bufs));
+        assert!(subs
+            .report(later, 0, KeepAlive::Default, false, &subs_bufs)
+            .is_none());
+
+        let ids = |rctx: &ReportContext<'_, '_, 3>| {
+            let ids = rctx.subscription().ids();
+            (ids.id, ids.peer_node_id)
+        };
+        let (first_id, first_node) = ids(&first);
+        let (second_id, second_node) = ids(&second);
+        let (third_id, third_node) = ids(&third);
+
+        let mut nodes = [first_node, second_node, third_node];
+        nodes.sort();
+        assert_eq!(nodes, [100, 101, 102]);
+
+        subs.state.lock(|s| {
+            assert_eq!(s.reporting.len(), 3);
+            assert_eq!(s.subscriptions_count, 3);
+            assert!(s.subscriptions.is_empty());
+        });
+
+        // The second subscriber replaces its subscription over another session:
+        // only its report is aborted
+        subs.replace(
+            &subs_bufs,
+            second.subscription().ids().fab_idx,
+            second_node,
+            7,
+        );
+        assert!(report_replaced(&subs, second_id, 5));
+        assert!(!report_replaced(&subs, first_id, 5));
+        assert!(!report_replaced(&subs, third_id, 5));
+
+        // The third subscription is removed: only that one goes
+        assert!(subs.remove(&subs_bufs, |sub| (sub.ids().id == third_id)
+            .then_some("test")));
+
+        first.set_keep();
+        second.set_keep();
+        third.set_keep();
+
+        // They complete in another order than they began
+        drop(second);
+        subs.state.lock(|s| {
+            assert_eq!(s.reporting.len(), 2);
+            assert_eq!(s.subscriptions_count, 2);
+        });
+
+        drop(first);
+        drop(third);
+
+        subs.state.lock(|s| {
+            assert!(s.reporting.is_empty());
+            assert_eq!(s.subscriptions_count, 1);
+            assert_eq!(s.subscriptions.len(), 1);
+            assert_eq!(s.subscriptions[0].ids().id, first_id);
+        });
     }
 
     #[test]

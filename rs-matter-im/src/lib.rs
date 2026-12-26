@@ -34,7 +34,7 @@
 
 use core::future::Future;
 use core::num::NonZeroU8;
-use core::pin::pin;
+use core::pin::{pin, Pin};
 
 use crate::access::NodeAccess as _;
 use crate::acl::Accessor;
@@ -60,13 +60,13 @@ use crate::tlv::{
 use crate::transport::exchange::{Exchange, ExchangeId};
 use crate::transport::MAX_TX_UDP_PAYLOAD_SIZE;
 use crate::utils::epoch::UtcTime;
-use crate::utils::futures::{select, select3, Coalesce, Either};
+use crate::utils::futures::{select, select3, select_slice, Coalesce, Either};
 use crate::utils::init::{init, Init};
 use crate::utils::payload::Payload;
 use crate::utils::storage::pooled::ByteBuffers;
-use crate::utils::storage::WriteBuf;
+use crate::utils::storage::{Vec, WriteBuf};
 use crate::utils::sync::blocking::CellMutex;
-use crate::utils::sync::{MaybeSend, MaybeSendSync};
+use crate::utils::sync::{IfMultiMutex, MaybeSend, MaybeSendSync};
 use crate::utils::timers::{Instant, Timer};
 use rs_matter_node::Transaction as _;
 
@@ -114,6 +114,21 @@ const BOOT_REASON_EVENT_ID: EventId = 0x03;
 const BASIC_INFORMATION_CLUSTER_ID: ClusterId = 0x0028;
 const START_UP_EVENT_ID: EventId = 0x00;
 const SHUT_DOWN_EVENT_ID: EventId = 0x01;
+
+/// What the reporters of the subscriptions share: a pass over the subscriptions
+/// in which all of them report, begun by one reporter and gone on with by the
+/// others (see `InteractionModel::next_report`).
+#[derive(Clone, Copy)]
+struct ReportPass {
+    /// When the pass began
+    now: Instant,
+    /// The event numbers watermark when the pass began
+    event_numbers_watermark: EventNumber,
+    /// The keep-alive in effect when the pass began
+    keep_alive: KeepAlive,
+    /// Whether all subscriptions report in this pass
+    report_all: bool,
+}
 
 /// An `ExchangeHandler` implementation capable of handling responder exchanges for the Interaction Model protocol.
 /// The mutable, owned-together state a [`InteractionModel`] operates on: the
@@ -507,18 +522,40 @@ where
     /// This drives the IM timeout checks, the data-model handler's own background
     /// job - which includes the operational connection managers of the Network
     /// Commissioning handlers - and the subscriptions reporting loop.
-    // Not an `async fn`, so that the future is declared `MaybeSend`
-    #[allow(clippy::manual_async_fn)]
+    ///
+    /// The reports go out to one subscription after the other; see
+    /// [`Self::run_with_reporters`] for reports that go out side by side.
     pub fn run<'r>(
         &'r self,
     ) -> impl Future<Output = Result<(), Error>> + MaybeSend + use<'r, 'a, C, B, T, K, R, NS, NE>
+    {
+        self.run_with_reporters::<1>()
+    }
+
+    /// Run the Data Model instance like [`Self::run`], with `P` reporters (at least
+    /// one) for the subscriptions.
+    ///
+    /// Each reporter reports to one subscription at a time. With one reporter, a
+    /// subscriber that takes long for its report - a large report, a slow
+    /// subscriber, one that stopped answering, which takes all retransmissions to
+    /// find out - holds up the reports to all others, and their subscriptions
+    /// expire if it takes longer than their max interval allows. With `P`
+    /// reporters, only `P` such subscribers at once do.
+    ///
+    /// Each reporter is a future of its own in the returned one, and a report
+    /// under way holds one buffer of the Interaction Model's buffers.
+    // Not an `async fn`, so that the future is declared `MaybeSend`
+    #[allow(clippy::manual_async_fn)]
+    pub fn run_with_reporters<'r, const P: usize>(
+        &'r self,
+    ) -> impl Future<Output = Result<(), Error>> + MaybeSend + use<'r, 'a, C, B, T, K, R, NS, NE, P>
     {
         async move {
             self.emit_boot_events_once();
 
             let mut timeouts = pin!(self.run_timeout_checks());
             let mut handler = pin!(self.handler.run(self));
-            let mut subs = pin!(self.process_subscriptions(self.matter));
+            let mut subs = pin!(self.process_subscriptions::<P>(self.matter));
 
             select3(&mut timeouts, &mut handler, &mut subs)
                 .coalesce()
@@ -1183,179 +1220,264 @@ where
     }
 
     /// Process all valid subscriptions in an endless loop, checking for changes
-    /// and reporting them to the peers.
-    // TODO: Report from a small pool of initiators (e.g. one per subscriber), so that
-    // a slow or unreachable subscriber does not hold up the reports to all others.
-    async fn process_subscriptions(&self, matter: &Matter<'_>) -> Result<(), Error> {
+    /// and reporting them to the peers, with `P` reporters.
+    ///
+    /// Each reporter reports to one subscription at a time, so up to `P` reports are
+    /// under way side by side, and a subscriber that is slow or does not answer holds
+    /// up one reporter, not the reports to all others. Which of them matters: a
+    /// subscription that is not reported to in time expires at its subscriber, and
+    /// here.
+    async fn process_subscriptions<const P: usize>(
+        &self,
+        matter: &Matter<'_>,
+    ) -> Result<(), Error> {
+        const {
+            core::assert!(P > 0, "at least one reporter");
+        }
+
+        // The reporters take turns in waiting for a subscription to report to
+        let pass = IfMultiMutex::<Option<ReportPass>>::new(None);
+
+        let mut reporters = Vec::<_, P>::new();
+        for _ in 0..P {
+            unwrap!(reporters
+                .push(self.report_subscriptions(matter, &pass))
+                .map_err(|_| ())); // Cannot fail because the vector has size P
+        }
+
+        // Pinned in place rather than with `pin!`, which would keep a second copy of
+        // the reporters in the future (see `Responder::run`). The shadowing makes the
+        // vector unnameable, so nothing can move it before it is dropped.
+        let reporters = unsafe { Pin::new_unchecked(reporters.as_mut_slice()) };
+
+        select_slice(reporters).await.0
+    }
+
+    /// One reporter: report to one subscription after the other, in an endless loop.
+    async fn report_subscriptions(
+        &self,
+        matter: &Matter<'_>,
+        pass: &IfMultiMutex<Option<ReportPass>>,
+    ) -> Result<(), Error> {
         loop {
-            // Sleep until the soonest subscription deadline: the end of a
-            // `min_int` quiet period for a subscription holding back a change,
-            // or the chosen liveness wake point. A change, event, removal, a torn
-            // down session, or a newly accepted subscription (the accept path
-            // notifies) all wake the loop early. With no subscription there is
-            // no deadline, so just wait to be notified.
-            let mut notification = pin!(self.state.subscriptions.notification.wait());
-            let mut session_removed = pin!(matter.transport().wait_session_removed());
+            let (mut rctx, keep_alive, send_if_empty) = self.next_report(matter, pass).await;
 
-            // An Intermittently Connected Device keeps its subscriptions alive
-            // with its own wake-ups (see `KeepAlive::Icd`).
-            let keep_alive = if matter.icd_advertisement().is_some() {
-                KeepAlive::Icd
-            } else {
-                KeepAlive::Default
-            };
+            let result = self
+                .process_subscription(matter, &mut rctx, send_if_empty)
+                .await;
 
-            // With no subscription (or none primed) the deadline is `Instant::MAX`,
-            // so the timer effectively never fires and the loop just waits to be
-            // notified. On an idle ICD, it coincides with the ICD's own wake-up.
-            let deadline = self.state.subscriptions.next_report_at(
-                self.state.events.watermark(),
-                keep_alive,
-                &self.subscriptions_buffers,
-            );
-            let mut timeout = pin!(Timer::at(deadline));
+            // Whether the subscription leaves the table (the subscriber answered the
+            // report with a non-success status, i.e. a deliberate unsubscribe, or a
+            // resumed one could not be reached), so its persisted record is purged.
+            let mut dropped = false;
 
-            select3(&mut notification, &mut timeout, &mut session_removed).await;
+            match result {
+                Ok(true) => rctx.set_keep(),
+                // Not kept: the subscriber tore the subscription down (or we
+                // could not report). Dropping it from the table on `rctx`
+                // drop means its persisted record must be purged too.
+                Ok(false) => dropped = true,
+                Err(e) => {
+                    // Sessions to the subscriber are left alone. If the peer
+                    // stopped acknowledging, the transport has already marked
+                    // the session defunct, so the retry establishes a fresh one,
+                    // unless the peer revives the session first. After any other
+                    // failure the session is still healthy, and other exchanges
+                    // may be using it.
+                    let (fab_idx, peer_node_id) = {
+                        let ids = rctx.subscription().ids();
+                        (ids.fab_idx, ids.peer_node_id)
+                    };
 
-            let now = Instant::now();
+                    warn!(
+                        "Error processing subscription (fab {}, node {:x}): {:?}",
+                        fab_idx.get(),
+                        peer_node_id,
+                        e
+                    );
 
-            // First remove all expired or no-longer valid subscriptions
+                    // An ICD drops the subscription: retrying it would keep the
+                    // device awake, and hold its sleep back for a subscriber
+                    // that may well be gone for good.
+                    //
+                    // Otherwise, keep the subscription to retry, but do NOT
+                    // advance its watermarks: the changes/events this report was
+                    // carrying never reached the subscriber and must be re-sent.
+                    // Unless this was the first report of a subscription resumed
+                    // from persistent storage: that one is given up on.
+                    if keep_alive == KeepAlive::Icd {
+                        rctx.set_drop_failed();
+                    } else {
+                        rctx.set_keep_retry();
+                    }
 
-            let mut removed_any = false;
-            loop {
-                let removed = self
-                    .state
-                    .subscriptions
-                    .remove(&self.subscriptions_buffers, |sub| {
-                        if sub.is_expired(now) {
-                            return Some("expired");
-                        }
-
-                        matter.with_state(|state| {
-                            if state.fabrics.get(sub.ids().fab_idx).is_none() {
-                                return Some("fabric removed");
-                            }
-
-                            // A subscription is NOT dropped merely because the
-                            // session it was accepted on is gone (eviction,
-                            // peer-side re-handshake, unreachable peer, a received
-                            // Close, ...): reports route by `(fabric, node)` and a
-                            // fresh session is established on demand. A session
-                            // ending is a transport event, not a subscription
-                            // teardown. It ends only through its own lifecycle —
-                            // `max_int` liveness timeout (handled above as
-                            // "expired"), or the subscriber answering a report with
-                            // a non-success status (handled in the report loop, which
-                            // then purges the persisted record).
-                            None
-                        })
-                    });
-
-                removed_any |= removed;
-
-                if !removed {
-                    break;
-                }
-            }
-
-            // Keep the persisted set an exact mirror of the (now-smaller) table:
-            // any dropped subscription's record is removed so it will not be
-            // resumed on the next reboot.
-            if removed_any {
-                self.persist_subscriptions();
-            }
-
-            // Now report while there are subscriptions which are due for reporting
-
-            let event_numbers_watermark = self.state.events.watermark();
-
-            // Track whether any subscription left the table during reporting (the
-            // subscriber answered a report with a non-success status, i.e. a
-            // deliberate unsubscribe, or a resumed one could not be reached), so
-            // its persisted record can be purged.
-            let mut dropped_any = false;
-
-            // On an ICD, once a subscription reports, all of them do - empty if
-            // they have nothing to report: the device is awake for it anyway, and
-            // they then keep alive together rather than each with a wake-up of its
-            // own.
-            let report_all = keep_alive == KeepAlive::Icd
-                && self.state.subscriptions.any_reportable(
-                    now,
-                    event_numbers_watermark,
-                    keep_alive,
-                    &self.subscriptions_buffers,
-                );
-
-            loop {
-                let Some(mut rctx) = self.state.subscriptions.report(
-                    now,
-                    event_numbers_watermark,
-                    keep_alive,
-                    report_all,
-                    &self.subscriptions_buffers,
-                ) else {
-                    break;
-                };
-
-                let send_if_empty = report_all || rctx.should_send_if_empty(keep_alive);
-
-                let result = self
-                    .process_subscription(matter, &mut rctx, send_if_empty)
-                    .await;
-
-                match result {
-                    Ok(true) => rctx.set_keep(),
-                    // Not kept: the subscriber tore the subscription down (or we
-                    // could not report). Dropping it from the table on `rctx`
-                    // drop means its persisted record must be purged too.
-                    Ok(false) => dropped_any = true,
-                    Err(e) => {
-                        // Sessions to the subscriber are left alone. If the peer
-                        // stopped acknowledging, the transport has already marked
-                        // the session defunct, so the retry establishes a fresh one,
-                        // unless the peer revives the session first. After any other
-                        // failure the session is still healthy, and other exchanges
-                        // may be using it.
-                        let (fab_idx, peer_node_id) = {
-                            let ids = rctx.subscription().ids();
-                            (ids.fab_idx, ids.peer_node_id)
-                        };
-
-                        warn!(
-                            "Error processing subscription (fab {}, node {:x}): {:?}",
-                            fab_idx.get(),
-                            peer_node_id,
-                            e
-                        );
-
-                        // An ICD drops the subscription: retrying it would keep the
-                        // device awake, and hold its sleep back for a subscriber
-                        // that may well be gone for good.
-                        //
-                        // Otherwise, keep the subscription to retry, but do NOT
-                        // advance its watermarks: the changes/events this report was
-                        // carrying never reached the subscriber and must be re-sent.
-                        // Unless this was the first report of a subscription resumed
-                        // from persistent storage: that one is given up on.
-                        if keep_alive == KeepAlive::Icd {
-                            rctx.set_drop_failed();
-                        } else {
-                            rctx.set_keep_retry();
-                        }
-
-                        if !rctx.is_kept() {
-                            dropped_any = true;
-                        }
+                    if !rctx.is_kept() {
+                        dropped = true;
                     }
                 }
             }
 
+            // Give the subscription back to the table
+            drop(rctx);
+
             // A subscription that was torn down during reporting is now gone from
             // the table; re-persist so the on-disk set stays an exact mirror and
             // the torn-down subscription is not resumed on the next reboot.
-            if dropped_any {
+            if dropped {
                 self.persist_subscriptions();
+            }
+
+            // Trim changed-attr entries that have been reported by every
+            // subscription, so the table does not accumulate stale promoted wildcards.
+            self.state.subscriptions.purge_reported_changes();
+
+            // The reporter which waits for the next subscription did not see this
+            // one: it was not in the table. Let it look again.
+            self.state.subscriptions.notification.notify();
+        }
+    }
+
+    /// Wait until a subscription is due for reporting, and begin its report. Returns
+    /// the report, the keep-alive in effect, and whether to report even if there is
+    /// nothing to report.
+    ///
+    /// One reporter at a time waits here, as the holder of `pass`; the others are
+    /// reporting, or queue for their turn. Expired and no-longer valid
+    /// subscriptions are removed on the way.
+    async fn next_report(
+        &self,
+        matter: &Matter<'_>,
+        pass: &IfMultiMutex<Option<ReportPass>>,
+    ) -> (SubscriptionReport<'a, '_, NS>, KeepAlive, bool) {
+        let mut pass = pass.lock().await;
+
+        loop {
+            let current = if let Some(current) = pass.as_ref() {
+                // A pass in which all subscriptions report: go on with it
+                *current
+            } else {
+                // Sleep until the soonest subscription deadline: the end of a
+                // `min_int` quiet period for a subscription holding back a change,
+                // or the chosen liveness wake point. A change, event, removal, a torn
+                // down session, or a newly accepted subscription (the accept path
+                // notifies) all wake the loop early. With no subscription there is
+                // no deadline, so just wait to be notified.
+                let mut notification = pin!(self.state.subscriptions.notification.wait());
+                let mut session_removed = pin!(matter.transport().wait_session_removed());
+
+                // An Intermittently Connected Device keeps its subscriptions alive
+                // with its own wake-ups (see `KeepAlive::Icd`).
+                let keep_alive = if matter.icd_advertisement().is_some() {
+                    KeepAlive::Icd
+                } else {
+                    KeepAlive::Default
+                };
+
+                // With no subscription (or none primed) the deadline is `Instant::MAX`,
+                // so the timer effectively never fires and the loop just waits to be
+                // notified. On an idle ICD, it coincides with the ICD's own wake-up.
+                let deadline = self.state.subscriptions.next_report_at(
+                    self.state.events.watermark(),
+                    keep_alive,
+                    &self.subscriptions_buffers,
+                );
+                let mut timeout = pin!(Timer::at(deadline));
+
+                select3(&mut notification, &mut timeout, &mut session_removed).await;
+
+                let now = Instant::now();
+
+                // First remove all expired or no-longer valid subscriptions
+
+                let mut removed_any = false;
+                loop {
+                    let removed =
+                        self.state
+                            .subscriptions
+                            .remove(&self.subscriptions_buffers, |sub| {
+                                if sub.is_expired(now) {
+                                    return Some("expired");
+                                }
+
+                                matter.with_state(|state| {
+                                    if state.fabrics.get(sub.ids().fab_idx).is_none() {
+                                        return Some("fabric removed");
+                                    }
+
+                                    // A subscription is NOT dropped merely because the
+                                    // session it was accepted on is gone (eviction,
+                                    // peer-side re-handshake, unreachable peer, a received
+                                    // Close, ...): reports route by `(fabric, node)` and a
+                                    // fresh session is established on demand. A session
+                                    // ending is a transport event, not a subscription
+                                    // teardown. It ends only through its own lifecycle —
+                                    // `max_int` liveness timeout (handled above as
+                                    // "expired"), or the subscriber answering a report with
+                                    // a non-success status (handled in the report loop, which
+                                    // then purges the persisted record).
+                                    None
+                                })
+                            });
+
+                    removed_any |= removed;
+
+                    if !removed {
+                        break;
+                    }
+                }
+
+                // Keep the persisted set an exact mirror of the (now-smaller) table:
+                // any dropped subscription's record is removed so it will not be
+                // resumed on the next reboot.
+                if removed_any {
+                    self.persist_subscriptions();
+                }
+
+                let event_numbers_watermark = self.state.events.watermark();
+
+                // On an ICD, once a subscription reports, all of them do - empty if
+                // they have nothing to report: the device is awake for it anyway, and
+                // they then keep alive together rather than each with a wake-up of its
+                // own.
+                let report_all = keep_alive == KeepAlive::Icd
+                    && self.state.subscriptions.any_reportable(
+                        now,
+                        event_numbers_watermark,
+                        keep_alive,
+                        &self.subscriptions_buffers,
+                    );
+
+                ReportPass {
+                    now,
+                    event_numbers_watermark,
+                    keep_alive,
+                    report_all,
+                }
+            };
+
+            let rctx = self.state.subscriptions.report(
+                current.now,
+                current.event_numbers_watermark,
+                current.keep_alive,
+                current.report_all,
+                &self.subscriptions_buffers,
+            );
+
+            // Only a pass in which all subscriptions report goes on with the next
+            // reporter: it tells by its time which of them have reported. Every
+            // other report starts from the present, as its time is where the
+            // subscription's intervals are counted from - a time from before the
+            // reporter waited for its turn would make the subscription expire early.
+            *pass = rctx
+                .is_some()
+                .then_some(current)
+                .filter(|current| current.report_all);
+
+            if let Some(rctx) = rctx {
+                let send_if_empty =
+                    current.report_all || rctx.should_send_if_empty(current.keep_alive);
+
+                break (rctx, current.keep_alive, send_if_empty);
             }
 
             // Periodically trim changed-attr entries that have been reported by every
@@ -1390,9 +1512,13 @@ where
         };
 
         let session_id = exchange.id().session_id();
+        let subscription_id = ids.id;
 
         let report = self.report_data(rctx, &mut tx, &mut exchange, None, send_if_empty);
-        let replaced = self.state.subscriptions.wait_report_replaced(session_id);
+        let replaced = self
+            .state
+            .subscriptions
+            .wait_report_replaced(subscription_id, session_id);
 
         let primed = match select(report, replaced).await {
             Either::First(primed) => primed?,
