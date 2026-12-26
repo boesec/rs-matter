@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * `Transport`, and with it `Matter`, grows by 24 bytes
 * Fix: the built-in mDNS responder repeats the query of a resolve that is not answered, about 1 s and 3 s after the first one, so that one lost packet no longer costs the resolve. A resolve sends at most three queries within the 5 seconds of its timeout
 * Fix: a node which does not answer at any address it announces over mDNS is also tried at the link-local address its answer came from (`ResolvedNode::sender`). Only for CASE, as the last attempt, with the built-in mDNS responder, and only if the node announces an address on this link but no link-local one. Other responders can give the address to the new `Transport::try_deposit_mdns_resolve_from`
+* Fix: the label set by `UpdateFabricLabel` is stored, so it survives a restart
+* Fix: a fabric label that is too long is refused and leaves the old one, rather than emptying it
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
