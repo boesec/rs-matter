@@ -52,9 +52,9 @@ use crate::fabric::MAX_GROUPS_PER_FABRIC;
 use crate::fmt::Bytes;
 use crate::im::PROTO_ID_INTERACTION_MODEL;
 use crate::network::mdns::{
-    merge_resolve_candidate, score_ip_address_on_link, BrowseIds, MdnsBrowse, MdnsBrowseMatch,
-    MdnsBrowseQuery, MdnsBrowseState, MdnsRemoteService, MdnsResolveState, ResolvedAddr,
-    ResolvedNode, MAX_BROWSE_IDS, MAX_MDNS_RESOLVES, MAX_RESOLVE_CANDIDATES,
+    answer_sender, merge_resolve_candidate, score_ip_address_on_link, BrowseIds, MdnsBrowse,
+    MdnsBrowseMatch, MdnsBrowseQuery, MdnsBrowseState, MdnsRemoteService, MdnsResolveState,
+    ResolvedAddr, ResolvedNode, MAX_BROWSE_IDS, MAX_MDNS_RESOLVES, MAX_RESOLVE_CANDIDATES,
     RESOLVE_REPEAT_INTERVALS_MS,
 };
 use crate::network::{MatterRemoteService, NetworkMulticast};
@@ -544,10 +544,20 @@ impl Transport {
                 sai,
                 sat,
                 long_idle,
+                sender,
                 ..
             } => {
                 let mut node = ResolvedNode {
                     addrs: Vec::new(),
+                    // A node that announces a link-local address has told which one
+                    // to use, and a sender with another one is another host.
+                    sender: sender
+                        .filter(|_| {
+                            !addrs.iter().any(|addr| {
+                                matches!(addr.ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+                            })
+                        })
+                        .map(SocketAddr::V6),
                     tcp_capable: *tcp_capable,
                     sii: *sii,
                     sai: *sai,
@@ -773,6 +783,26 @@ impl Transport {
         A: Iterator<Item = IpAddr> + Clone,
         T: Iterator<Item = (&'a str, &'a str)> + Clone,
     {
+        self.try_deposit_mdns_resolve_from(answer, local_ipv6, None)
+    }
+
+    /// The same as [`Self::try_deposit_mdns_resolve`], for a responder that knows
+    /// `from` which address the answer was sent.
+    ///
+    /// For an operational node this can be one more address to try, after the
+    /// announced ones, see [`ResolvedNode::sender`]. A commissionable node is
+    /// reached at its announced addresses only: PASE proves that the peer knows
+    /// the passcode, but not that it is the node which was looked up, as CASE does.
+    pub fn try_deposit_mdns_resolve_from<'a, I, A, T>(
+        &self,
+        answer: &MdnsRemoteService<I, A, T>,
+        local_ipv6: &[Ipv6Addr],
+        from: Option<SocketAddr>,
+    ) where
+        I: ToLabelIter,
+        A: Iterator<Item = IpAddr> + Clone,
+        T: Iterator<Item = (&'a str, &'a str)> + Clone,
+    {
         let Some(port) = answer.port else {
             return;
         };
@@ -810,6 +840,19 @@ impl Transport {
                             continue;
                         }
 
+                        // Without failover (`max-resolve-candidates-1`) there is no
+                        // second attempt that could use it.
+                        let sender = from
+                            .filter(|_| {
+                                MAX_RESOLVE_CANDIDATES > 1
+                                    && matches!(service, MatterRemoteService::Operational { .. })
+                            })
+                            .and_then(|from| {
+                                let addrs = answer.addrs.clone();
+
+                                answer_sender(from, port, scope_id, addrs, local_ipv6)
+                            });
+
                         *state = MdnsResolveState::Resolved {
                             service: service.clone(),
                             addrs,
@@ -819,6 +862,7 @@ impl Transport {
                             sai,
                             sat,
                             long_idle,
+                            sender,
                         };
 
                         changed = true;
@@ -938,7 +982,8 @@ impl Transport {
 
     /// Resolve the addresses of operational node `node_id` of the fabric with
     /// `compressed_fabric_id`, ours or not (e.g. from [`Self::browse`]),
-    /// best-scored first.
+    /// best-scored first. These are the announced ones, without
+    /// [`ResolvedNode::sender`].
     pub async fn resolve_operational_addrs(
         &self,
         compressed_fabric_id: u64,
@@ -3810,9 +3855,9 @@ mod resolve_tests {
 
     use futures_lite::future::{block_on, yield_now, zip};
 
-    use crate::error::ErrorCode;
+    use crate::error::{Error, ErrorCode};
     use crate::network::mdns::{
-        DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES, MAX_RESOLVE_CANDIDATES,
+        DottedName, MdnsRemoteService, ResolvedNode, MAX_MDNS_RESOLVES, MAX_RESOLVE_CANDIDATES,
     };
     use crate::network::MatterRemoteService;
     use crate::utils::futures::{join_array, select, Either};
@@ -4004,6 +4049,178 @@ mod resolve_tests {
         );
         // The TXT-less second deposit did not clobber the first one's params.
         assert_eq!(resolved.sii, Some(300));
+    }
+
+    const SCOPE_ID: u32 = 7;
+    const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    const ON_LINK: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1);
+    const OFF_LINK: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1);
+    const LOCAL: [Ipv6Addr; 1] = [Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 2)];
+
+    /// The mDNS answer comes from `ip` on the interface `scope_id`.
+    fn from_v6(ip: Ipv6Addr, scope_id: u32) -> SocketAddr {
+        SocketAddr::V6(SocketAddrV6::new(ip, 5353, 0, scope_id))
+    }
+
+    /// Resolve `service`, which `answers` answer: each the addresses it announces,
+    /// and where it comes from.
+    fn resolve_from(
+        service: MatterRemoteService,
+        answers: &[(&[IpAddr], SocketAddr)],
+    ) -> Result<ResolvedNode, Error> {
+        let transport = Transport::new(None);
+        let responder = transport.mdns_responder();
+
+        block_on(async {
+            let resolver = transport.resolve(service.clone(), 100);
+
+            let responder = async {
+                responder.wait_resolve_request().await;
+
+                let mut name = String::<128>::new();
+                service.instance_name(&mut name);
+
+                for (addrs, from) in answers {
+                    transport.try_deposit_mdns_resolve_from(
+                        &MdnsRemoteService {
+                            instance_name: DottedName(name.as_str()),
+                            port: Some(1234),
+                            addrs: addrs.iter().copied(),
+                            txt: core::iter::empty::<(&str, &str)>(),
+                            scope_id: SCOPE_ID,
+                        },
+                        &LOCAL,
+                        Some(*from),
+                    );
+                }
+            };
+
+            zip(resolver, responder).await.0
+        })
+    }
+
+    /// The sender of an answer from `from` which announces `addrs`.
+    fn sender(addrs: &[IpAddr], from: SocketAddr) -> Option<SocketAddr> {
+        resolve_from(op_service(), &[(addrs, from)]).unwrap().sender
+    }
+
+    /// The sender comes after the announced address, with the port of the service
+    /// and the interface it was heard on as the scope.
+    #[cfg(not(feature = "max-resolve-candidates-1"))]
+    #[test]
+    fn resolve_ends_with_the_sender() {
+        for (from_scope_id, scope_id) in [(9, 9), (0, SCOPE_ID)] {
+            let resolved = resolve_from(
+                op_service(),
+                &[(&[ON_LINK.into()], from_v6(LINK_LOCAL, from_scope_id))],
+            )
+            .unwrap();
+
+            assert!(resolved.candidates().eq([
+                SocketAddr::new(ON_LINK.into(), 1234),
+                SocketAddr::V6(SocketAddrV6::new(LINK_LOCAL, 1234, 0, scope_id)),
+            ]));
+        }
+    }
+
+    /// A list full of announced addresses keeps all of them, and the sender
+    /// still comes after them.
+    #[cfg(not(feature = "max-resolve-candidates-1"))]
+    #[test]
+    fn full_candidate_list_keeps_the_sender() {
+        // The on-link one is the last in the packet, after more than fit.
+        let mut announced = [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)); MAX_RESOLVE_CANDIDATES + 2];
+        for (index, addr) in announced.iter_mut().enumerate() {
+            *addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, index as u16 + 1).into();
+        }
+        announced[MAX_RESOLVE_CANDIDATES + 1] = ON_LINK.into();
+
+        let from = from_v6(LINK_LOCAL, SCOPE_ID);
+        let with_sender = resolve_from(op_service(), &[(&announced, from)]).unwrap();
+        let without_sender = resolve_from(
+            op_service(),
+            &[(&announced, from_v6(Ipv6Addr::UNSPECIFIED, 0))],
+        )
+        .unwrap();
+
+        assert_eq!(without_sender.sender, None);
+        assert_eq!(with_sender.addrs.len(), MAX_RESOLVE_CANDIDATES);
+        assert_eq!(with_sender.addrs, without_sender.addrs);
+        assert_eq!(with_sender.candidates().count(), MAX_RESOLVE_CANDIDATES + 1);
+        assert_eq!(
+            with_sender.candidates().last(),
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                LINK_LOCAL, 1234, 0, SCOPE_ID
+            )))
+        );
+    }
+
+    /// An answer that need not come from the node itself does not add its sender.
+    #[test]
+    fn sender_of_a_relayed_answer_is_not_a_candidate() {
+        let from = from_v6(LINK_LOCAL, SCOPE_ID);
+
+        // A node behind a border router or a reflector: none of its addresses is
+        // on this link.
+        assert_eq!(sender(&[OFF_LINK.into()], from), None);
+        assert_eq!(sender(&[Ipv4Addr::new(10, 0, 0, 5).into()], from), None);
+
+        // The node announces a link-local address, its own or the sender's.
+        let other = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+        assert_eq!(sender(&[ON_LINK.into(), other.into()], from), None);
+        assert_eq!(sender(&[ON_LINK.into(), LINK_LOCAL.into()], from), None);
+
+        // The same with a further answer.
+        let resolved = resolve_from(
+            op_service(),
+            &[(&[ON_LINK.into()], from), (&[other.into()], from)],
+        )
+        .unwrap();
+        assert_eq!(resolved.sender, None);
+    }
+
+    /// Only a link-local sender is a candidate.
+    #[test]
+    fn sender_that_is_not_link_local_is_not_a_candidate() {
+        let ipv4 = Ipv4Addr::new(10, 0, 0, 5);
+
+        for from in [
+            SocketAddr::new(ipv4.into(), 5353),
+            // As a dual-stack socket gives it
+            from_v6(ipv4.to_ipv6_mapped(), 0),
+            from_v6(OFF_LINK, 0),
+        ] {
+            assert_eq!(sender(&[ON_LINK.into()], from), None);
+        }
+    }
+
+    /// The sender does not make an answer without addresses complete: the resolve
+    /// waits for one with addresses, as the same node sends over IPv4 and IPv6.
+    #[test]
+    fn sender_does_not_complete_an_answer_without_addresses() {
+        let from = from_v6(LINK_LOCAL, SCOPE_ID);
+
+        let err = resolve_from(op_service(), &[(&[], from)]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound);
+
+        let ipv4 = SocketAddr::new(Ipv4Addr::new(10, 0, 0, 5).into(), 5353);
+        let resolved =
+            resolve_from(op_service(), &[(&[], ipv4), (&[ON_LINK.into()], from)]).unwrap();
+        assert_eq!(resolved.addr(), Some(SocketAddr::new(ON_LINK.into(), 1234)));
+        assert_eq!(resolved.sender.is_some(), MAX_RESOLVE_CANDIDATES > 1);
+    }
+
+    /// PASE does not prove which node answers, so the sender is no candidate for
+    /// a commissionable node.
+    #[test]
+    fn sender_is_not_a_candidate_for_a_commissionable_node() {
+        let resolved = resolve_from(
+            MatterRemoteService::Commissionable { id: 0x1122 },
+            &[(&[ON_LINK.into()], from_v6(LINK_LOCAL, SCOPE_ID))],
+        )
+        .unwrap();
+
+        assert_eq!(resolved.sender, None);
     }
 
     /// Without an answer, a resolve times out and releases the slot (drop-clean),

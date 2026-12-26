@@ -193,7 +193,7 @@ max-resolve-candidates-2 = ["rs-matter-transport/max-resolve-candidates-2"]
 # No failover: only the best-scored address is ever tried.
 max-resolve-candidates-1 = ["rs-matter-transport/max-resolve-candidates-1"]
 
-# Number of mDNS resolves in flight at the same time. Each one takes 152 bytes of
+# Number of mDNS resolves in flight at the same time. Each one takes 184 bytes of
 # `Matter`, with the default number of resolve candidates.
 max-mdns-resolves-32 = ["rs-matter-transport/max-mdns-resolves-32"]
 max-mdns-resolves-16 = ["rs-matter-transport/max-mdns-resolves-16"]
