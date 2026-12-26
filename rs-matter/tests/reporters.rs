@@ -15,18 +15,20 @@
  *    limitations under the License.
  */
 
-//! The reporters of the subscriptions, with two subscribers of one publisher
+//! The reporters of the subscriptions, with the subscribers of one publisher
 //! over an in-memory network.
 //!
-//! The publisher runs the e2e Interaction Model handler with two reporters
-//! (`InteractionModel::run_with_reporters`). Both subscribers subscribe to the
-//! same attribute. One of them is slow: it answers a report only after
-//! `SLOW_REPORT_SECS`. The other one has the shortest max interval the publisher
-//! grants, shorter than the slow one's report takes.
+//! The publisher runs the e2e Interaction Model handler with several reporters
+//! (`InteractionModel::run_with_reporters`), and has slow subscribers.
 //!
-//! What the test proves: while the report to the slow subscriber is under way,
-//! the other subscriber gets a change at once, gets its keep-alive reports
-//! within its max interval, and so keeps its subscription.
+//! What the tests prove:
+//! - While the report to a subscriber that takes `SLOW_REPORT_SECS` for it is
+//!   under way, a subscriber with a max interval shorter than that gets a change
+//!   at once, gets its keep-alive reports within its max interval, and so keeps
+//!   its subscription.
+//! - While a report to one or the other of two slow subscribers is under way
+//!   all the time and single attributes keep changing, every report carries the
+//!   attributes which changed, and no others.
 
 #![cfg(all(feature = "std", feature = "async-io"))]
 
@@ -47,13 +49,13 @@ use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::{AttrChangeNotifier, Dataver, Privilege};
 use rs_matter::error::Error;
 use rs_matter::im::{
-    AttrPath, GenericPath, InteractionModel, InteractionModelState, OpCode, StatusResp,
-    SubscribeResp, PROTO_ID_INTERACTION_MODEL,
+    AttrPath, AttrResp, GenericPath, InteractionModel, InteractionModelState, OpCode,
+    ReportDataResp, StatusResp, SubscribeResp, PROTO_ID_INTERACTION_MODEL,
 };
 use rs_matter::persist::DummyKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::ExchangeInitiator as _;
-use rs_matter::tlv::{TLVElement, TLVTag, ToTLV};
+use rs_matter::tlv::{FromTLV, TLVElement, TLVTag, ToTLV};
 use rs_matter::transport::exchange::{Exchange, MessageMeta};
 use rs_matter::transport::network::{
     Address, NetworkReceive, NetworkSend, NoNetwork, MAX_RX_PACKET_SIZE,
@@ -81,13 +83,11 @@ const PUBLISHER_NODE_ID: u64 = 123456;
 /// Node ID of the first subscriber; the others follow.
 const SUBSCRIBER_NODE_ID: u64 = 445566;
 
-/// The subscribers: the one with the short max interval, and the slow one.
-const SUBSCRIBERS: usize = 2;
+/// The subscribers: the fast one, the slow one, and another slow one.
+const SUBSCRIBERS: usize = 3;
 const FAST: usize = 0;
 const SLOW: usize = 1;
-
-/// The reporters of the publisher.
-const REPORTERS: usize = 2;
+const SLOW_TOO: usize = 2;
 
 /// How long the slow subscriber takes to answer a report.
 const SLOW_REPORT_SECS: u64 = 20;
@@ -393,15 +393,24 @@ fn spawn_with_large_stack(f: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
-/// A subscriber that takes `SLOW_REPORT_SECS` for a report holds up one reporter.
-/// The subscriber with a max interval of half that time is reported to by the other
-/// one meanwhile: it gets a change at once and its keep-alives in time, and still has
-/// its subscription when the slow report is over.
-///
-/// With one reporter, the change and the keep-alives waited for the slow report, and
-/// the subscription with the short max interval expired.
-#[test]
-fn test_slow_subscriber_does_not_hold_up_the_others() {
+/// What a scenario works with: the subscribers, and the publisher's side of it.
+struct Net<'a> {
+    /// The subscribers, each with a session with the publisher.
+    subscribers: &'a [Matter<'static>; SUBSCRIBERS],
+    /// Tell the publisher that the attribute at `(endpoint, cluster, attribute)` changed.
+    change: &'a dyn Fn(u16, u32, u32),
+    /// Whether the publisher has a subscription of the subscriber, and is not
+    /// reporting on it at this moment.
+    has_subscription: &'a dyn Fn(usize) -> bool,
+}
+
+/// Run `scenario` with a publisher with `REPORTERS` reporters and the subscribers,
+/// until it completes. Panics if it fails, or takes longer than
+/// `SCENARIO_TIMEOUT_SECS`.
+fn run_scenario<const REPORTERS: usize, F>(scenario: F)
+where
+    F: AsyncFnOnce(&Net<'_>) -> Result<(), Error> + Send + 'static,
+{
     init_env_logger();
 
     spawn_with_large_stack(|| {
@@ -445,7 +454,7 @@ fn test_slow_subscriber_does_not_hold_up_the_others() {
 
         let crypto = test_only_crypto();
         let buffers: MatterBuffers = MatterBuffers::new();
-        let state = InteractionModelState::<3, 0>::new();
+        let state = InteractionModelState::<SUBSCRIBERS, 0>::new();
 
         let mut rand = crypto.rand().unwrap();
         let on_off_handler = on_off::OnOffHandler::new_standalone(
@@ -463,17 +472,19 @@ fn test_slow_subscriber_does_not_hold_up_the_others() {
         let publisher_inbox = Inbox::new();
         let subscriber_inboxes: [Inbox; SUBSCRIBERS] = [const { Inbox::new() }; SUBSCRIBERS];
 
-        let reports: [Reports; SUBSCRIBERS] = [const { RefCell::new(std::vec::Vec::new()) }; 2];
-
         let fab_idx = NonZeroU8::new(1).unwrap();
         let has_subscription = |index: usize| {
             state
                 .subscriptions()
                 .has_subscription_for(fab_idx, SUBSCRIBER_NODE_ID + index as u64)
         };
+        let change = |endpoint, cluster, attr| im.notify_attr_changed(endpoint, cluster, attr);
 
-        // The publisher's attribute changes
-        let change = || im.notify_attr_changed(0, echo_cluster::ID, ATT1);
+        let net = Net {
+            subscribers: &subscribers,
+            change: &change,
+            has_subscription: &has_subscription,
+        };
 
         futures_lite::future::block_on(async {
             let publisher_run = publisher.run(
@@ -499,80 +510,99 @@ fn test_slow_subscriber_does_not_hold_up_the_others() {
             )
             .coalesce();
 
-            let take_reports = select(
-                take_reports(&subscribers[FAST], Duration::from_millis(0), &reports[FAST]),
-                take_reports(
-                    &subscribers[SLOW],
-                    Duration::from_secs(SLOW_REPORT_SECS),
-                    &reports[SLOW],
-                ),
-            )
-            .coalesce();
-
-            let mut nodes = pin!(select3(
-                select(publisher_run, subscribers_run),
-                publish,
-                take_reports
-            ));
-
-            let mut scenario = pin!(async {
-                subscribe(&subscribers[FAST], 1, 1, SHORT_MAX_INT_SECS).await?;
-                subscribe(&subscribers[SLOW], 2, LONG_MAX_INT_SECS, LONG_MAX_INT_SECS).await?;
-
-                info!("=== A change which the slow subscriber takes long for ===");
-                change();
-
-                let slow_since = next_report(&reports[SLOW], 0).await;
-                next_report(&reports[FAST], 0).await;
-
-                info!("=== A change while the report to the slow subscriber is under way ===");
-                let seen = reports[FAST].borrow().len();
-                let changed_at = Instant::now();
-                change();
-
-                let prompt = Duration::from_secs(PROMPT_SECS);
-                let reported = select(next_report(&reports[FAST], seen), Timer::after(prompt));
-                let Either::First(reported_at) = reported.await else {
-                    panic!("the change did not reach the fast subscriber within {PROMPT_SECS}s");
-                };
-                assert!(reported_at - changed_at < prompt);
-
-                info!("=== Keep-alives while the report to the slow subscriber is under way ===");
-                // Until the slow subscriber has answered, and the publisher has
-                // begun its next report to it: of the second change
-                next_report(&reports[SLOW], 1).await;
-
-                assert!(
-                    Instant::now() - slow_since >= Duration::from_secs(SLOW_REPORT_SECS),
-                    "the slow subscriber was not slow"
-                );
-                // The subscription is in the publisher's table, but for the moments
-                // in which it is being reported on
-                let kept = async {
-                    while !has_subscription(FAST) {
-                        Timer::after(Duration::from_millis(10)).await;
-                    }
-                };
-                let Either::First(()) = select(kept, Timer::after(prompt)).await else {
-                    panic!("the fast subscriber lost its subscription");
-                };
-
-                info!("=== A change after the slow report ===");
-                let seen = reports[FAST].borrow().len();
-                change();
-                next_report(&reports[FAST], seen).await;
-
-                Ok::<_, Error>(())
-            });
-
+            let mut nodes = pin!(select(select(publisher_run, subscribers_run), publish));
+            let mut scenario = pin!(scenario(&net));
             let mut timeout = pin!(Timer::after(Duration::from_secs(SCENARIO_TIMEOUT_SECS)));
 
             match select3(&mut nodes, &mut scenario, &mut timeout).await {
-                Either3::First(_) => panic!("A node, the publisher or a subscriber exited"),
+                Either3::First(_) => panic!("A node or the publisher exited"),
                 Either3::Second(result) => result.unwrap(),
                 Either3::Third(_) => panic!("Scenario timed out after {SCENARIO_TIMEOUT_SECS}s"),
             }
         });
+    });
+}
+
+/// A subscriber that takes `SLOW_REPORT_SECS` for a report holds up one reporter.
+/// The subscriber with a max interval of half that time is reported to by the other
+/// one meanwhile: it gets a change at once and its keep-alives in time, and still has
+/// its subscription when the slow report is over.
+///
+/// With one reporter, the change and the keep-alives waited for the slow report, and
+/// the subscription with the short max interval expired.
+#[test]
+fn test_slow_subscriber_does_not_hold_up_the_others() {
+    // A reporter for the slow subscriber, and one for the fast one
+    run_scenario::<2, _>(async |net: &Net<'_>| {
+        let subscribers = net.subscribers;
+        let change = || (net.change)(0, echo_cluster::ID, ATT1);
+
+        let reports: [Reports; 2] = [const { RefCell::new(std::vec::Vec::new()) }; 2];
+
+        let take_reports = select(
+            take_reports(&subscribers[FAST], Duration::from_millis(0), &reports[FAST]),
+            take_reports(
+                &subscribers[SLOW],
+                Duration::from_secs(SLOW_REPORT_SECS),
+                &reports[SLOW],
+            ),
+        )
+        .coalesce();
+
+        let steps = async {
+            subscribe(&subscribers[FAST], 1, 1, SHORT_MAX_INT_SECS).await?;
+            subscribe(&subscribers[SLOW], 2, LONG_MAX_INT_SECS, LONG_MAX_INT_SECS).await?;
+
+            info!("=== A change which the slow subscriber takes long for ===");
+            change();
+
+            let slow_since = next_report(&reports[SLOW], 0).await;
+            next_report(&reports[FAST], 0).await;
+
+            info!("=== A change while the report to the slow subscriber is under way ===");
+            let seen = reports[FAST].borrow().len();
+            let changed_at = Instant::now();
+            change();
+
+            let prompt = Duration::from_secs(PROMPT_SECS);
+            let reported = select(next_report(&reports[FAST], seen), Timer::after(prompt));
+            let Either::First(reported_at) = reported.await else {
+                panic!("the change did not reach the fast subscriber within {PROMPT_SECS}s");
+            };
+            assert!(reported_at - changed_at < prompt);
+
+            info!("=== Keep-alives while the report to the slow subscriber is under way ===");
+            // Until the slow subscriber has answered, and the publisher has
+            // begun its next report to it: of the second change
+            next_report(&reports[SLOW], 1).await;
+
+            assert!(
+                Instant::now() - slow_since >= Duration::from_secs(SLOW_REPORT_SECS),
+                "the slow subscriber was not slow"
+            );
+            // The subscription is in the publisher's table, but for the moments
+            // in which it is being reported on
+            let kept = async {
+                while !(net.has_subscription)(FAST) {
+                    Timer::after(Duration::from_millis(10)).await;
+                }
+            };
+            let Either::First(()) = select(kept, Timer::after(prompt)).await else {
+                panic!("the fast subscriber lost its subscription");
+            };
+
+            info!("=== A change after the slow report ===");
+            let seen = reports[FAST].borrow().len();
+            change();
+            next_report(&reports[FAST], seen).await;
+
+            Ok::<_, Error>(())
+        };
+
+        match select(steps, take_reports).await {
+            Either::First(result) => result?,
+            Either::Second(result) => panic!("a subscriber stopped taking reports: {result:?}"),
+        }
 
         let fast = reports[FAST].borrow();
 
@@ -597,5 +627,292 @@ fn test_slow_subscriber_does_not_hold_up_the_others() {
 
         // The change, and at least one keep-alive, during the slow report
         assert!(fast.len() >= 4, "reports to the fast subscriber: {fast:?}");
+
+        Ok(())
+    });
+}
+
+/// An attribute: its endpoint, its cluster and its ID.
+type Attr = (u16, u32, u32);
+
+/// The attributes of the reports of a subscriber, one list for each report.
+type AttrReports = RefCell<std::vec::Vec<std::vec::Vec<Attr>>>;
+
+/// Add the attributes of the report chunk `payload` to `attrs`, and return whether
+/// more chunks follow.
+fn report_attrs(payload: &[u8], attrs: &mut std::vec::Vec<Attr>) -> Result<bool, Error> {
+    let report = ReportDataResp::from_tlv(&TLVElement::new(payload))?;
+
+    if let Some(attr_reports) = report.attr_reports {
+        for attr_report in attr_reports.iter() {
+            let path = match attr_report? {
+                AttrResp::Data(data) => data.path,
+                AttrResp::Status(status) => status.path,
+            };
+
+            attrs.push((
+                path.endpoint.unwrap(),
+                path.cluster.unwrap(),
+                path.attr.unwrap(),
+            ));
+        }
+    }
+
+    Ok(report.more_chunks.unwrap_or(false))
+}
+
+/// Answer what was received over `exchange` with success.
+async fn send_success(exchange: &mut Exchange<'_>) -> Result<(), Error> {
+    let mut buf = [0; 16];
+    let mut wb = WriteBuf::new(&mut buf);
+    StatusResp::default().to_tlv(&TLVTag::Anonymous, &mut wb)?;
+
+    exchange
+        .send(
+            MessageMeta::new(
+                PROTO_ID_INTERACTION_MODEL,
+                OpCode::StatusResponse as u8,
+                true,
+            ),
+            wb.as_slice(),
+        )
+        .await
+}
+
+/// Subscribe `subscriber` to all attributes of the publisher, and return the ones
+/// of the priming report.
+async fn subscribe_to_all(subscriber: &Matter<'_>) -> Result<std::vec::Vec<Attr>, Error> {
+    let paths = [AttrPath::from_gp(&GenericPath::new(None, None, None))];
+    let request = TestSubscribeReq {
+        min_int_floor: 0,
+        max_int_ceil: LONG_MAX_INT_SECS,
+        ..TestSubscribeReq::reqs(&paths)
+    };
+
+    let mut exchange = initiate(subscriber).await?;
+
+    exchange
+        .send_with(|_, wb| {
+            request.to_tlv(&TLVTag::Anonymous, &mut *wb)?;
+
+            Ok(Some(MessageMeta::new(
+                PROTO_ID_INTERACTION_MODEL,
+                OpCode::SubscribeRequest as u8,
+                true,
+            )))
+        })
+        .await?;
+
+    let mut attrs = std::vec::Vec::new();
+
+    loop {
+        {
+            let rx = exchange.recv().await?;
+
+            if rx.meta().proto_opcode == OpCode::SubscribeResponse as u8 {
+                break;
+            }
+
+            assert_eq!(rx.meta().proto_opcode, OpCode::ReportData as u8);
+            report_attrs(rx.payload(), &mut attrs)?;
+        }
+
+        send_success(&mut exchange).await?;
+    }
+
+    exchange.acknowledge().await?;
+
+    Ok(attrs)
+}
+
+/// Take the reports which the publisher sends to `subscriber`, one after the other,
+/// and note the attributes of each. The last chunk of a report is answered when
+/// `hold` completes.
+async fn take_attr_reports<H>(
+    subscriber: &Matter<'_>,
+    hold: H,
+    reports: &AttrReports,
+) -> Result<(), Error>
+where
+    H: AsyncFn(),
+{
+    loop {
+        let mut exchange = Exchange::accept(subscriber.transport()).await?;
+        let mut attrs = std::vec::Vec::new();
+
+        loop {
+            let more = {
+                let rx = exchange.recv().await?;
+                assert_eq!(rx.meta().proto_opcode, OpCode::ReportData as u8);
+
+                report_attrs(rx.payload(), &mut attrs)?
+            };
+
+            if !more {
+                break;
+            }
+
+            send_success(&mut exchange).await?;
+        }
+
+        reports.borrow_mut().push(attrs);
+
+        // Acknowledged, but not answered yet
+        exchange.acknowledge().await?;
+
+        hold().await;
+
+        send_success(&mut exchange).await?;
+    }
+}
+
+/// How many attributes change in turn. More than the publisher remembers changes
+/// of (`MAX_CHANGED_ATTRS`) before it starts to merge them into changes of whole
+/// clusters and endpoints.
+const CHANGING_ATTRS: usize = 21;
+
+/// How often each of them changes.
+const CHANGE_ROUNDS: usize = 4;
+
+/// How many changes are made while the slow subscriber answers one report.
+const SLOW_REPORT_CHANGES: usize = 4;
+
+/// Single attributes of many clusters change one after the other, all the time.
+/// One subscriber takes each report at once. The second one takes as long for a
+/// report as `SLOW_REPORT_CHANGES` changes take. The third one answers a report when
+/// the next report to the second one has begun. So a report to one of the two is
+/// under way at any time.
+///
+/// Every report to every subscriber carries attributes which changed, and no others,
+/// and a report to the fast subscriber carries the one that just changed.
+///
+/// When the publisher kept every change for as long as any report was under way, its
+/// table of changes filled up, the changes were merged into changes of whole clusters,
+/// and every report carried all attributes of those.
+#[test]
+fn test_slow_subscriber_does_not_turn_changes_into_full_reports() {
+    // A reporter for each subscriber
+    run_scenario::<SUBSCRIBERS, _>(async |net: &Net<'_>| {
+        let subscribers = net.subscribers;
+
+        let reports: [AttrReports; SUBSCRIBERS] =
+            [const { RefCell::new(std::vec::Vec::new()) }; SUBSCRIBERS];
+        let changes = core::cell::Cell::new(0);
+
+        let at_once = async || ();
+        let after_changes = async || {
+            let until = changes.get() + SLOW_REPORT_CHANGES;
+
+            while changes.get() < until {
+                Timer::after(Duration::from_millis(5)).await;
+            }
+        };
+
+        let after_slow_report = async || {
+            let seen = reports[SLOW].borrow().len();
+
+            while reports[SLOW].borrow().len() == seen {
+                Timer::after(Duration::from_millis(5)).await;
+            }
+        };
+
+        let take_reports = select3(
+            take_attr_reports(&subscribers[FAST], at_once, &reports[FAST]),
+            take_attr_reports(&subscribers[SLOW], after_changes, &reports[SLOW]),
+            take_attr_reports(
+                &subscribers[SLOW_TOO],
+                after_slow_report,
+                &reports[SLOW_TOO],
+            ),
+        )
+        .coalesce();
+
+        let steps = async {
+            let mut all = std::vec::Vec::new();
+            for subscriber in subscribers {
+                all = subscribe_to_all(subscriber).await?;
+            }
+
+            // The first two attributes of every cluster, which all have more
+            let mut changing = std::vec::Vec::<Attr>::new();
+            for attr in &all {
+                let of_cluster = |other: &&Attr| (other.0, other.1) == (attr.0, attr.1);
+
+                if changing.iter().filter(of_cluster).count() < 2 {
+                    assert!(all.iter().filter(of_cluster).count() > 2);
+                    changing.push(*attr);
+                }
+            }
+            changing.truncate(CHANGING_ATTRS);
+            assert_eq!(changing.len(), CHANGING_ATTRS);
+
+            let prompt = Duration::from_secs(PROMPT_SECS);
+
+            for round in 0..CHANGE_ROUNDS {
+                info!("=== Round {round} of the changes ===");
+
+                for attr in &changing {
+                    let seen = reports[FAST].borrow().len();
+
+                    (net.change)(attr.0, attr.1, attr.2);
+                    changes.set(changes.get() + 1);
+
+                    // The fast subscriber has got it before the next one changes
+                    let reported = async {
+                        while !reports[FAST].borrow()[seen..]
+                            .iter()
+                            .any(|report| report.contains(attr))
+                        {
+                            Timer::after(Duration::from_millis(5)).await;
+                        }
+                    };
+                    let Either::First(()) = select(reported, Timer::after(prompt)).await else {
+                        panic!("the change of {attr:?} did not reach the fast subscriber");
+                    };
+                }
+            }
+
+            Ok::<_, Error>(changing)
+        };
+
+        let changing = match select(steps, take_reports).await {
+            Either::First(result) => result?,
+            Either::Second(result) => panic!("a subscriber stopped taking reports: {result:?}"),
+        };
+
+        for (index, reports) in reports.iter().enumerate() {
+            let reports = reports.borrow();
+
+            for report in reports.iter() {
+                let unchanged = report
+                    .iter()
+                    .filter(|attr| !changing.contains(attr))
+                    .collect::<std::vec::Vec<_>>();
+
+                assert!(
+                    unchanged.is_empty(),
+                    "a report to subscriber {index} carries {} attributes, of which {} did not \
+                     change: {unchanged:?}",
+                    report.len(),
+                    unchanged.len()
+                );
+
+                if index == FAST {
+                    assert_eq!(
+                        report.len(),
+                        1,
+                        "a report to subscriber {index}: {report:?}"
+                    );
+                }
+            }
+        }
+
+        // The slow subscribers took their share of reports
+        for index in [SLOW, SLOW_TOO] {
+            let slow = reports[index].borrow();
+            assert!(slow.len() >= 4, "reports to subscriber {index}: {slow:?}");
+        }
+
+        Ok(())
     });
 }
