@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * The built-in responder sends the queries of the resolves requested during its random delay right behind each other, rather than each after a delay of its own
   * Fix: an answer for another node which arrived right after the answer for the node being resolved added its addresses to the result
   * `Transport`, and with it `Matter`, grows by 24 bytes
+* Fix: the built-in mDNS responder repeats the query of a resolve that is not answered, about 1 s and 3 s after the first one, so that one lost packet no longer costs the resolve. A resolve sends at most three queries within the 5 seconds of its timeout
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

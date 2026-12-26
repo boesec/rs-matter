@@ -30,6 +30,7 @@ use crate::pairing::qr::QrPayload;
 use crate::session::PeerMrpParams;
 use crate::tlv::EitherIter;
 use crate::utils::storage::{String, Vec, WriteBuf};
+use crate::utils::timers::Instant;
 use crate::utils::write_split;
 use crate::TransportHost;
 
@@ -994,6 +995,13 @@ cfg_if! {
     }
 }
 
+/// When the query of an unanswered resolve is repeated, in milliseconds since the
+/// query before: after a second, then at doubled intervals (RFC 6762 section 5.2).
+///
+/// A further repeat would be due after 7 s, when
+/// [`Transport::RESOLVE_TIMEOUT_MS`](crate::Transport::RESOLVE_TIMEOUT_MS) is over.
+pub(crate) const RESOLVE_REPEAT_INTERVALS_MS: [u64; 2] = [1_000, 2_000];
+
 /// The state of one slot of the mDNS resolve "rendezvous" shared between
 /// `Transport::resolve` callers and the running mDNS responder.
 ///
@@ -1006,7 +1014,14 @@ pub(crate) enum MdnsResolveState {
     /// A caller has placed a request; the responder has not yet picked it up.
     Requested { service: MatterRemoteService },
     /// The responder picked up the request and sent the query; awaiting an answer.
-    InFlight { service: MatterRemoteService },
+    InFlight {
+        service: MatterRemoteService,
+        /// How many queries the responder reported as sent; 0 for a responder
+        /// that does not have them repeated.
+        queries: u8,
+        /// When the query is due again, if at all.
+        repeat_at: Option<Instant>,
+    },
     /// The responder deposited the resolved addresses + MRP/session params.
     Resolved {
         /// What was resolved, so that further deposits for it find the slot.
