@@ -2007,18 +2007,17 @@ mod tests {
     #[test]
     fn repeats_are_bounded_and_do_not_hold_up_a_first_query() {
         with_two_nodes(async |net, nodes| {
-            const ABSENT: usize = MAX_MDNS_RESOLVES - 1;
+            // All slots but one, so none with one slot
+            let ids: [u64; MAX_MDNS_RESOLVES - 1] =
+                core::array::from_fn(|index| 100 + index as u64);
 
-            let absent = join_array(core::array::from_fn::<_, ABSENT, _>(|index| {
-                nodes[0]
-                    .transport()
-                    .resolve_commissionable_addrs(100 + index as u64)
-            }));
+            let absent =
+                join_array(ids.map(|id| nodes[0].transport().resolve_commissionable_addrs(id)));
 
             let present = async {
                 // Until the first repeats are due
-                if ABSENT > 0 {
-                    wait_sent(net, |_| net.queries(100).len() == 2).await;
+                if let Some(id) = ids.first() {
+                    wait_sent(net, |_| net.queries(*id).len() == 2).await;
                 }
 
                 let start = Instant::now();
@@ -2032,11 +2031,11 @@ mod tests {
             let (absent, ()) = zip(absent, present).await;
             assert!(absent.iter().all(|result| result.is_err()));
 
-            for index in 0..ABSENT {
-                assert_eq!(net.queries(100 + index as u64).len(), 3);
+            for id in ids {
+                assert_eq!(net.queries(id).len(), 3);
             }
             assert_eq!(net.queries(2).len(), 1);
-            assert_eq!(net.queries.lock(|queries| queries.len()), 3 * ABSENT + 1);
+            assert_eq!(net.queries.lock(|queries| queries.len()), 3 * ids.len() + 1);
         });
     }
 
