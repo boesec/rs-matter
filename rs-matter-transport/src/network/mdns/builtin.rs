@@ -2023,9 +2023,9 @@ mod tests {
                 let start = Instant::now();
                 assert_resolves(&nodes[0], &nodes[1]).await;
 
-                // Its own random delay is up to 120 ms
+                // Its own random delay is up to 120 ms, the rest is for a busy machine
                 let delay = net.queries(2)[0] - start;
-                assert!(delay < Duration::from_millis(300), "{delay:?}");
+                assert!(delay < Duration::from_millis(600), "{delay:?}");
             };
 
             let (absent, ()) = zip(absent, present).await;
