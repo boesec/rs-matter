@@ -1546,11 +1546,8 @@ impl Fabrics {
         }
 
         let fabric = self.fabric_mut(fab_idx)?;
-        fabric.label.clear();
-        fabric
-            .label
-            .push_str(label)
-            .map_err(|_| FabricErrorCode::InvalidValue)?;
+        // Parsed before it is assigned, so that a label that is too long leaves the old one
+        fabric.label = label.parse().map_err(|_| FabricErrorCode::InvalidValue)?;
 
         Ok(fabric)
     }
@@ -2473,6 +2470,7 @@ pub(crate) mod tests {
                 .code(),
             FabricErrorCode::InvalidValue
         );
+        assert_eq!(fabrics.get(idx(2)).unwrap().label(), "x".repeat(32));
 
         assert_eq!(
             fabrics.update_label(idx(7), "x").unwrap_err().code(),
