@@ -648,6 +648,7 @@ impl ClusterHandler for NocHandler<'_> {
         info!("Got Update Fabric Label Request: {:?}", request.label());
 
         let mut updated_fab_idx = None;
+        let mut persist = FabricPersist::new(ctx.kv());
 
         let status = NodeOperationalCertStatusEnum::map(ctx.transaction_id().with_state(
             self.matter,
@@ -666,13 +667,28 @@ impl ClusterHandler for NocHandler<'_> {
                 let fab_idx = NonZeroU8::new(sess.get_local_fabric_idx())
                     .ok_or(ErrorCode::GennCommInvalidAuthentication)?;
 
-                let fabric = state.fabrics.update_label(fab_idx, request.label()?)?;
+                let label = request.label()?;
+                let unchanged = state
+                    .fabrics
+                    .get(fab_idx)
+                    .is_some_and(|fabric| fabric.label() == label);
+
+                let fabric = state.fabrics.update_label(fab_idx, label)?;
 
                 updated_fab_idx = Some(fabric.fab_idx().get());
+
+                // The label of a fabric with a pending `AddNOC` / `UpdateNOC`
+                // is stored with that fabric by `CommissioningComplete`, and is
+                // rolled back with it if the fail-safe expires.
+                if !unchanged && !state.failsafe.has_pending_noc_for(fab_idx) {
+                    persist.store(fabric)?;
+                }
 
                 Ok(())
             },
         ))?;
+
+        persist.run()?;
 
         // UpdateFabricLabel mutates the Fabrics list
         ctx.notify_own_cluster_changed();
