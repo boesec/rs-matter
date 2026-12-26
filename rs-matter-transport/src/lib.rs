@@ -2555,7 +2555,6 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
         unwrap!(result)
     }
 
-    /// Whether `payload` is a Secure Channel Status Report carrying `code`.
     /// Remove the session of the decoded RX `packet` if the packet is a `CloseSession`
     /// status report received within a secure session, and return whether it was.
     ///
@@ -2588,6 +2587,7 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
         })
     }
 
+    /// Whether `payload` is a Secure Channel Status Report carrying `code`.
     fn is_sc_status_code(payload: &mut [u8], code: SCStatusCodes) -> bool {
         let mut pb = ParseBuf::new(payload);
 
