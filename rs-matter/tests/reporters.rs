@@ -546,10 +546,16 @@ fn test_slow_subscriber_does_not_hold_up_the_others() {
                     Instant::now() - slow_since >= Duration::from_secs(SLOW_REPORT_SECS),
                     "the slow subscriber was not slow"
                 );
-                assert!(
-                    has_subscription(FAST),
-                    "the fast subscriber lost its subscription"
-                );
+                // The subscription is in the publisher's table, but for the moments
+                // in which it is being reported on
+                let kept = async {
+                    while !has_subscription(FAST) {
+                        Timer::after(Duration::from_millis(10)).await;
+                    }
+                };
+                let Either::First(()) = select(kept, Timer::after(prompt)).await else {
+                    panic!("the fast subscriber lost its subscription");
+                };
 
                 info!("=== A change after the slow report ===");
                 let seen = reports[FAST].borrow().len();
