@@ -2132,10 +2132,19 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                     .await?;
                 }
                 Err(e) if matches!(e.code(), ErrorCode::NoExchange) => {
-                    mrp_log!(
-                        "\n>>RCV {}\n      => No valid exchange found, dropping",
-                        packet
-                    );
+                    // A `CloseSession` is sent in an exchange of its own, which is not
+                    // opened here: the message asks for no answer
+                    if self.close_session_if_asked(packet) {
+                        warn!(
+                            "\n>>RCV {}\n      => Close session received, removing this session",
+                            packet
+                        );
+                    } else {
+                        mrp_log!(
+                            "\n>>RCV {}\n      => No valid exchange found, dropping",
+                            packet
+                        );
+                    }
                 }
                 Err(e) if matches!(e.code(), ErrorCode::InvalidProto) => {
                     warn!(
@@ -2162,26 +2171,11 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                     if meta.is_standalone_ack() {
                         // No need to propagate this further
                         debug!("\n>>RCV {}\n      => Standalone Ack, dropping", packet);
-                    } else if meta.is_sc_status()
-                        && Self::is_sc_status_code(
-                            &mut packet.buf[packet.payload_start..],
-                            SCStatusCodes::CloseSession,
-                        )
-                    {
+                    } else if self.close_session_if_asked(packet) {
                         warn!(
                             "\n>>RCV {}\n      => Close session received, removing this session",
                             packet
                         );
-
-                        self.transport.with_sessions(|sessions| {
-                            if let Some(session_id) = sessions
-                                .get_for_rx(&packet.peer, &packet.header.plain)
-                                .map(|sess| sess.id)
-                            {
-                                sessions.remove(session_id);
-                                self.transport().notify_session_removed();
-                            }
-                        });
                     } else {
                         self.transport()
                             .counters
@@ -2562,6 +2556,38 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
     }
 
     /// Whether `payload` is a Secure Channel Status Report carrying `code`.
+    /// Remove the session of the decoded RX `packet` if the packet is a `CloseSession`
+    /// status report received within a secure session, and return whether it was.
+    ///
+    /// A peer sends `CloseSession` as the first and only message of a new exchange,
+    /// so the packet has no exchange here unless its exchange ID happens to be
+    /// that of an open one.
+    fn close_session_if_asked<const N: usize>(&self, packet: &mut Packet<N>) -> bool {
+        if !packet.header.plain.is_encrypted()
+            || !MessageMeta::from(&packet.header.proto).is_sc_status()
+            || !Self::is_sc_status_code(
+                &mut packet.buf[packet.payload_start..],
+                SCStatusCodes::CloseSession,
+            )
+        {
+            return false;
+        }
+
+        self.transport.with_sessions(|sessions| {
+            let Some(session_id) = sessions
+                .get_for_rx(&packet.peer, &packet.header.plain)
+                .map(|sess| sess.id)
+            else {
+                return false;
+            };
+
+            sessions.remove(session_id);
+            self.transport().notify_session_removed();
+
+            true
+        })
+    }
+
     fn is_sc_status_code(payload: &mut [u8], code: SCStatusCodes) -> bool {
         let mut pb = ParseBuf::new(payload);
 
@@ -3174,6 +3200,83 @@ mod tests {
             tx.tx_info.payload_state,
             TxPayloadState::NotEncoded { .. }
         ));
+    }
+
+    /// A `CloseSession` which a peer sends in a new exchange, as it does when it
+    /// evicts a session or shuts down, removes the session it arrives on.
+    #[test]
+    fn close_session_in_a_new_exchange_removes_the_session() {
+        use crate::crypto::CanonAeadKeyRef;
+
+        const KEY: CanonAeadKeyRef = CanonAeadKeyRef::new(&[7; 16]);
+
+        // The session of the node `local` with the node `peer`, on a transport of its own;
+        // the session ID of each is its node ID
+        let host = |local: u16, peer: u16| {
+            let host = TestHost(Transport::new(None));
+
+            let mut session = ReservedSession::reserve_now(&host.0, test_only_crypto()).unwrap();
+            session
+                .update(
+                    local as _,
+                    peer as _,
+                    peer,
+                    local,
+                    Address::new(),
+                    SessionMode::Case {
+                        fab_idx: NonZeroU8::new(1).unwrap(),
+                        cat_ids: Default::default(),
+                    },
+                    Some(KEY),
+                    Some(KEY),
+                    None,
+                    None,
+                )
+                .unwrap();
+            session.complete();
+
+            host
+        };
+
+        let sender = host(1, 2);
+        let receiver = host(2, 1);
+        let crypto = test_only_crypto();
+
+        // The sender evicts its session, which queues the `CloseSession`
+        let mut tx = block_on(sender.0.get_if_tx(|packet| packet.buf.is_empty()));
+        // Eviction only takes sessions last used before the current tick.
+        let created = Instant::now();
+        while Instant::now() <= created {
+            core::hint::spin_loop();
+        }
+        assert!(sender
+            .0
+            .write_evict_some_session_packet(&crypto, &mut tx, true)
+            .unwrap());
+
+        let mut rx = Packet::<256>::new();
+        rx.peer = Address::new();
+        rx.buf
+            .extend_from_slice(&tx.buf[tx.payload_start..])
+            .unwrap();
+        rx.payload_start = 0;
+
+        let runner = TransportRunner::new(&receiver, test_only_crypto());
+
+        // The message opens no exchange ...
+        assert_eq!(
+            runner.decode_packet(&mut rx).unwrap_err().code(),
+            ErrorCode::NoExchange
+        );
+        receiver
+            .0
+            .with_sessions(|sessions| assert_eq!(sessions.iter().count(), 1));
+
+        // ... and still closes the session
+        assert!(runner.close_session_if_asked(&mut rx));
+        receiver
+            .0
+            .with_sessions(|sessions| assert!(sessions.iter().next().is_none()));
     }
 
     /// Encode an unencrypted message from the ephemeral node ID `src`, as a peer sends it.
