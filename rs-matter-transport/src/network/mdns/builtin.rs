@@ -1417,6 +1417,8 @@ mod tests {
 
     use domain::base::Message;
 
+    use futures_lite::future::zip;
+
     use std::boxed::Box;
     use std::collections::VecDeque;
     use std::vec::Vec;
@@ -1997,6 +1999,62 @@ mod tests {
             // The next repeat would be due now, 7 s after the first query
             Timer::after(Duration::from_millis(2_500)).await;
             assert_eq!(net.queries(100).len(), 3);
+        });
+    }
+
+    /// Many resolves at the same time send three queries each, and their repeats
+    /// do not hold up the first query of another one.
+    #[test]
+    fn repeats_are_bounded_and_do_not_hold_up_a_first_query() {
+        with_two_nodes(async |net, nodes| {
+            const ABSENT: usize = MAX_MDNS_RESOLVES - 1;
+
+            let absent = join_array(core::array::from_fn::<_, ABSENT, _>(|index| {
+                nodes[0]
+                    .transport()
+                    .resolve_commissionable_addrs(100 + index as u64)
+            }));
+
+            let present = async {
+                // Until the first repeats are due
+                if ABSENT > 0 {
+                    wait_sent(net, |_| net.queries(100).len() == 2).await;
+                }
+
+                let start = Instant::now();
+                assert_resolves(&nodes[0], &nodes[1]).await;
+
+                // Its own random delay is up to 120 ms
+                let delay = net.queries(2)[0] - start;
+                assert!(delay < Duration::from_millis(300), "{delay:?}");
+            };
+
+            let (absent, ()) = zip(absent, present).await;
+            assert!(absent.iter().all(|result| result.is_err()));
+
+            for index in 0..ABSENT {
+                assert_eq!(net.queries(100 + index as u64).len(), 3);
+            }
+            assert_eq!(net.queries(2).len(), 1);
+            assert_eq!(net.queries.lock(|queries| queries.len()), 3 * ABSENT + 1);
+        });
+    }
+
+    /// Two resolves of the same node, the second one placed when the first one
+    /// has sent all its queries, send three each.
+    #[test]
+    fn resolves_of_the_same_node_have_their_own_queries() {
+        with_two_nodes(async |net, nodes| {
+            let first = nodes[0].transport().resolve_commissionable_addrs(100);
+            let second = async {
+                wait_sent(net, |_| net.queries(100).len() == 3).await;
+
+                nodes[0].transport().resolve_commissionable_addrs(100).await
+            };
+
+            let (first, second) = zip(first, second).await;
+            assert!(first.is_err() && second.is_err());
+            assert_eq!(net.queries(100).len(), 6);
         });
     }
 
