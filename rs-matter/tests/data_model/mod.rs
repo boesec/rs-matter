@@ -22,6 +22,7 @@ mod aux_acl;
 mod commands;
 mod commissioning_window;
 mod events;
+mod failsafe_expiry;
 mod fan_control;
 mod gen_diag;
 #[cfg(feature = "groups")]
