@@ -48,6 +48,15 @@ max-group-keys-per-fabric-3 = []
 max-group-keys-per-fabric-2 = []
 
 # Number of endpoints that can be members of a group (per fabric).
+# Every group entry holds that many endpoint IDs, in RAM and in the BLOB of its fabric:
+# with the larger tables, pick a `kv-blob-store-*` that takes a fabric with all its groups full
+# (32 groups of 100 endpoints make a BLOB of about 12 KB, of 128 endpoints about 15 KB).
+max-group-endpoints-per-fabric-128 = []
+max-group-endpoints-per-fabric-100 = []
+max-group-endpoints-per-fabric-64 = []
+max-group-endpoints-per-fabric-32 = []
+max-group-endpoints-per-fabric-16 = []
+max-group-endpoints-per-fabric-8 = []
 max-group-endpoints-per-fabric-5 = []
 max-group-endpoints-per-fabric-4 = []
 # Default number of endpoints that can be members of a group (per fabric).

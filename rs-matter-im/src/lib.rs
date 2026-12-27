@@ -2534,8 +2534,18 @@ where
         wb.start_struct(&TLVTag::Anonymous)?;
         wb.start_array(&TLVTag::Context(WriteRespTag::WriteResponses as u8))?;
 
+        // What a suppressed response collects is never sent. Dropping it
+        // after every item keeps a request that expands to many paths (a
+        // group with many member endpoints) from ending with `NoSpace`
+        // in the middle of its members.
+        let items_start = wb.get_tail();
+
         for item in expand_write(metadata, self.req, &accessor)? {
             self.invoker.process_write(&item?, &mut *wb).await?;
+
+            if suppress_resp {
+                wb.rewind_tail_to(items_start);
+            }
         }
 
         if suppress_resp {
@@ -2676,10 +2686,20 @@ where
 
         let large_messages = self.invoker.exchange().supports_large_payload()?;
 
+        // What a suppressed response collects is never sent. Dropping it
+        // after every item keeps a request that expands to many paths (a
+        // group with many member endpoints) from ending with `NoSpace`
+        // in the middle of its members.
+        let items_start = wb.get_tail();
+
         for item in expand_invoke(metadata, self.req, &accessor, large_messages)? {
             let item = item?;
             #[cfg_attr(not(feature = "groups"), allow(unused_variables))]
             let invoked = self.invoker.process_invoke(&item, &mut *wb).await?;
+
+            if suppress_resp {
+                wb.rewind_tail_to(items_start);
+            }
 
             #[cfg(feature = "groups")]
             if invoked {

@@ -238,7 +238,25 @@ mod groups {
     }
 
     cfg_if! {
-        if #[cfg(feature = "max-group-endpoints-per-fabric-5")] {
+        if #[cfg(feature = "max-group-endpoints-per-fabric-128")] {
+            /// Max number of endpoints per group entry.
+            pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 128;
+        } else if #[cfg(feature = "max-group-endpoints-per-fabric-100")] {
+            /// Max number of endpoints per group entry.
+            pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 100;
+        } else if #[cfg(feature = "max-group-endpoints-per-fabric-64")] {
+            /// Max number of endpoints per group entry.
+            pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 64;
+        } else if #[cfg(feature = "max-group-endpoints-per-fabric-32")] {
+            /// Max number of endpoints per group entry.
+            pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 32;
+        } else if #[cfg(feature = "max-group-endpoints-per-fabric-16")] {
+            /// Max number of endpoints per group entry.
+            pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 16;
+        } else if #[cfg(feature = "max-group-endpoints-per-fabric-8")] {
+            /// Max number of endpoints per group entry.
+            pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 8;
+        } else if #[cfg(feature = "max-group-endpoints-per-fabric-5")] {
             /// Max number of endpoints per group entry.
             pub const GROUP_ENDPOINTS_PER_FABRIC: usize = 5;
         } else if #[cfg(feature = "max-group-endpoints-per-fabric-4")] {

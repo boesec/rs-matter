@@ -48,6 +48,12 @@ max-group-keys-per-fabric-3 = ["rs-matter-node-core/max-group-keys-per-fabric-3"
 max-group-keys-per-fabric-2 = ["rs-matter-node-core/max-group-keys-per-fabric-2"]
 
 # Number of endpoints that can be members of a group (per fabric).
+max-group-endpoints-per-fabric-128 = ["rs-matter-node-core/max-group-endpoints-per-fabric-128"]
+max-group-endpoints-per-fabric-100 = ["rs-matter-node-core/max-group-endpoints-per-fabric-100"]
+max-group-endpoints-per-fabric-64 = ["rs-matter-node-core/max-group-endpoints-per-fabric-64"]
+max-group-endpoints-per-fabric-32 = ["rs-matter-node-core/max-group-endpoints-per-fabric-32"]
+max-group-endpoints-per-fabric-16 = ["rs-matter-node-core/max-group-endpoints-per-fabric-16"]
+max-group-endpoints-per-fabric-8 = ["rs-matter-node-core/max-group-endpoints-per-fabric-8"]
 max-group-endpoints-per-fabric-5 = ["rs-matter-node-core/max-group-endpoints-per-fabric-5"]
 max-group-endpoints-per-fabric-4 = ["rs-matter-node-core/max-group-endpoints-per-fabric-4"]
 # Default number of endpoints that can be members of a group (per fabric).
@@ -365,6 +371,11 @@ if-addrs = { workspace = true }
 [[test]]
 name = "mcsp"
 required-features = ["async-io", "groups", "max-group-keys-per-fabric-2", "max-groups-per-fabric-4"]
+
+# A group with more members than there are statuses in one message.
+[[test]]
+name = "group_invoke"
+required-features = ["groups", "max-group-keys-per-fabric-2", "max-groups-per-fabric-4", "max-group-endpoints-per-fabric-100"]
 
 # Checks that the futures of a node are `Send`, which they are only with `send-sync`.
 [[test]]
