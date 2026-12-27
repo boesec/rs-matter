@@ -181,7 +181,6 @@ fn a_chain_within_its_validity_periods_is_installed() {
     );
 }
 
-/// The period counts in CASE only.
 #[test]
 fn a_chain_that_is_not_valid_yet_is_installed() {
     for (root, icac, noc) in [
