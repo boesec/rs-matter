@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * Breaking: `FailSafe::add_trusted_root_cert` takes no time
   * New: `CertRef::verify_new_root` checks a root certificate without its validity period
 * Fix: the `AccessControlEntryChanged` event for the ACL entry which `AddNOC` creates names the administrator that sent the command over CASE. It always named the passcode, as over PASE
+* Fix: the expiry of the fail-safe reports `GeneralCommissioning::Breadcrumb`, which it resets, and moves the data version of the cluster
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

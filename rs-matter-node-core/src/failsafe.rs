@@ -220,6 +220,9 @@ pub const DEFAULT_FAILSAFE_EXPIRY_SECS: u16 = 60;
 /// sets the node's own.
 pub const DEFAULT_FAILSAFE_MAX_CUMULATIVE_SECS: u16 = 900;
 
+/// The ID of the General Commissioning cluster.
+const GENERAL_COMMISSIONING_CLUSTER_ID: ClusterId = 0x0030;
+
 /// The ID of the Operational Credentials cluster.
 const OPERATIONAL_CREDENTIALS_CLUSTER_ID: ClusterId = 0x003E;
 
@@ -384,13 +387,11 @@ impl FailSafe {
         // `OperationalCredentials::NOCs` / `Fabrics` (including `vvsc`,
         // `VIDVerificationStatement`, `vendorID` mutated in-failsafe by
         // `SetVIDVerificationStatement`) — to their persisted values. Notify
-        // so any active subscriptions re-report.
-        //
-        // TODO: this only flags subscriptions for re-reporting; it does
-        // *not* bump the affected clusters' data versions. `Failsafe`
-        // has no handle to the cluster meta needed to do that. Pre-existing
-        // limitation, not introduced by the timeout-vs-force-expiry path.
+        // so any active subscriptions re-report, and the data version of the
+        // cluster moves on. The same goes for `GeneralCommissioning::Breadcrumb`,
+        // which is 0 again.
         notify_change(ROOT_ENDPOINT_ID, OPERATIONAL_CREDENTIALS_CLUSTER_ID);
+        notify_change(ROOT_ENDPOINT_ID, GENERAL_COMMISSIONING_CLUSTER_ID);
 
         Ok(Some(Expiry { removed_fabric }))
     }
@@ -1428,7 +1429,10 @@ mod tests {
 
     /// The `(endpoint, cluster)` notifications an expiry emits.
     fn expected_expiry_changes() -> std::vec::Vec<(EndptId, ClusterId)> {
-        std::vec![(ROOT_ENDPOINT_ID, super::OPERATIONAL_CREDENTIALS_CLUSTER_ID,)]
+        std::vec![
+            (ROOT_ENDPOINT_ID, super::OPERATIONAL_CREDENTIALS_CLUSTER_ID),
+            (ROOT_ENDPOINT_ID, super::GENERAL_COMMISSIONING_CLUSTER_ID),
+        ]
     }
 
     #[test]

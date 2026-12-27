@@ -24,6 +24,7 @@ mod commands;
 mod commissioning_window;
 mod events;
 mod failsafe;
+mod failsafe_expiry;
 mod fan_control;
 mod gen_diag;
 #[cfg(feature = "groups")]
