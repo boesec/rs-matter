@@ -33,6 +33,7 @@ use rs_matter::error::{Error, ErrorCode};
 use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::respond::Responder;
+use rs_matter::rtc::{TimeGranularity, TimeSource};
 use rs_matter::sc::case::CaseInitiator;
 use rs_matter::sc::{OpCode, SecureChannel, PROTO_ID_SECURE_CHANNEL};
 use rs_matter::transport::exchange::Exchange;
@@ -131,7 +132,7 @@ fn is_sigma2(data: &[u8]) -> bool {
 /// not advertise is inherited from that hint.
 #[test]
 fn test_case_handshake() {
-    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, 0, 1);
+    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, 0, 1, None);
 }
 
 /// Test that retransmitting Sigma2 produces the same packet and still completes CASE.
@@ -140,13 +141,13 @@ fn test_case_handshake() {
 /// Dropping the responder's first Sigma2 forces that path.
 #[test]
 fn test_case_handshake_with_sigma2_retransmission() {
-    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(true, 0, 1);
+    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(true, 0, 1, None);
 }
 
 /// Test that one-shot CASE sessions do not cause BUSY when they fill the session table of the device.
 #[test]
 fn test_case_one_shot_sessions_on_full_session_table() {
-    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, 0, MAX_SESSIONS);
+    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, 0, MAX_SESSIONS, None);
 }
 
 /// Test that a Sigma1 for a node the device is not gets `NoSharedTrustRoots`, and that the
@@ -156,7 +157,7 @@ fn test_case_one_shot_sessions_on_full_session_table() {
 /// handshake after them only completes if no handler is left waiting for a Sigma3.
 #[test]
 fn test_case_no_shared_trust_roots() {
-    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, RESPONDER_HANDLERS + 1, 1);
+    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, RESPONDER_HANDLERS + 1, 1, None);
 }
 
 /// Test that handshakes started together, more than the device has handlers, all complete.
@@ -165,13 +166,37 @@ fn test_case_no_shared_trust_roots() {
 /// no handler. Those must not keep the Sigma3s from being read.
 #[test]
 fn test_case_handshakes_beyond_the_handlers() {
-    run_case_handshake_test::<1, 6>(false, 0, 1);
+    run_case_handshake_test::<1, 6>(false, 0, 1, None);
+}
+
+/// Test that a handshake fails when the clock of the device says that the certificates of
+/// the controller are not valid yet.
+///
+/// `AddNOC` installs such certificates, so this is where their validity period counts.
+#[test]
+fn test_case_device_checks_the_validity_period() {
+    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, 0, 1, Some(Side::Device));
+}
+
+/// Test that a handshake fails when the clock of the controller says that the certificates
+/// of the device are not valid yet.
+#[test]
+fn test_case_controller_checks_the_validity_period() {
+    run_case_handshake_test::<RESPONDER_HANDLERS, 1>(false, 0, 1, Some(Side::Controller));
+}
+
+/// The side of a handshake whose clock is before the start of all certificates.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Side {
+    Device,
+    Controller,
 }
 
 fn run_case_handshake_test<const HANDLERS: usize, const PARALLEL: usize>(
     drop_first_sigma2: bool,
     rejected: usize,
     handshakes: usize,
+    clock_behind: Option<Side>,
 ) {
     init_env_logger();
 
@@ -222,6 +247,20 @@ fn run_case_handshake_test<const HANDLERS: usize, const PARALLEL: usize>(
 
         let device_matter = Matter::new(&TEST_DEV_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
         let controller_matter = Matter::new(&TEST_CTL_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+
+        for (side, matter) in [
+            (Side::Device, &device_matter),
+            (Side::Controller, &controller_matter),
+        ] {
+            if clock_behind == Some(side) {
+                assert!(VALID_FOREVER.not_before > 0);
+                matter.with_state(|state| {
+                    state
+                        .rtc
+                        .set_utc_time(0, TimeGranularity::Microseconds, TimeSource::Admin, &())
+                });
+            }
+        }
 
         // ---- 3. Install the same fabric in both fabric tables ----
         //
@@ -391,6 +430,18 @@ fn run_case_handshake_test<const HANDLERS: usize, const PARALLEL: usize>(
                 packets[0], packets[1],
                 "CASE Sigma2 must be byte-identical when retransmitted"
             );
+        }
+
+        if clock_behind.is_some() {
+            assert_eq!(
+                result.unwrap_err().code(),
+                match clock_behind {
+                    // The status report of the device
+                    Some(Side::Device) => ErrorCode::Invalid,
+                    _ => ErrorCode::InvalidTime,
+                }
+            );
+            return;
         }
 
         result.unwrap();

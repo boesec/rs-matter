@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-* Fix: `AddTrustedRootCertificate` accepts a root certificate whose validity period does not include the node's time. The period is checked where the certificate is used, by `AddNOC`, `UpdateNOC` and CASE
+* Fix: `AddNOC` and `UpdateNOC` accept certificates whose validity period does not include the node's time, as CHIP does. CASE checks the period
+  * New: a refused chain is logged at `info` with the certificate and the check it does not pass, and so is an accepted certificate outside its validity period, with the seconds it is off
+  * New: `CertRef::verify_new_chain` checks the chain of a new NOC without its validity periods and says what it refuses; `CertRef::outside_validity` compares the validity period with a time
+  * Fix: an ICAC with the same key as its root is not taken for a self-signed certificate, so `AddNOC` and `UpdateNOC` accept it. `CertRef::is_self_signed` compares the names too
+* Fix: `AddTrustedRootCertificate` accepts a root certificate whose validity period does not include the node's time. The period is checked where the certificate is used, by CASE
   * Breaking: `FailSafe::add_trusted_root_cert` takes no time
   * New: `CertRef::verify_new_root` checks a root certificate without its validity period
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
