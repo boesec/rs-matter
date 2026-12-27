@@ -26,10 +26,12 @@ use log::info;
 
 use rs_matter::crypto::{test_only_crypto, Crypto};
 use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM};
-use rs_matter::error::Error;
+use rs_matter::error::{Error, ErrorCode};
 use rs_matter::respond::Responder;
 use rs_matter::sc::pase::{PaseInitiator, MAX_COMM_WINDOW_TIMEOUT_SECS};
-use rs_matter::sc::SecureChannel;
+use rs_matter::sc::{
+    complete_with_status, ExchangeInitiator as _, OpCode, SCStatusCodes, SecureChannel,
+};
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::{Address, NoNetwork};
 use rs_matter::utils::futures::{select, Coalesce, Either};
@@ -106,6 +108,113 @@ fn test_pase_handshake() {
         }
     });
 }
+
+/// Test that the initiator tells a busy device from one with another passcode.
+///
+/// The device does one PASE handshake at a time. While another commissioner is at it, it says
+/// that it is busy, and takes the next one afterwards.
+#[test]
+fn test_pase_busy_and_passcode_mismatch() {
+    init_env_logger();
+
+    futures_lite::future::block_on(async {
+        let device_matter = Matter::new(&TEST_DEV_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let controller_matter = Matter::new(&TEST_CTL_DET_MRP, TEST_DEV_COMM, &TEST_DEV_ATT, 0);
+        let crypto = test_only_crypto();
+
+        let (device_socket, controller_socket) = create_localhost_socket_pair();
+        let peer_addr = Address::Udp(device_socket.get_ref().local_addr().unwrap());
+
+        device_matter
+            .open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &())
+            .unwrap();
+
+        let sc = SecureChannel::new(&device_matter, &crypto, &());
+        let responder = Responder::new("device", sc, &device_matter, 0);
+
+        let device_fut = async {
+            select(
+                device_matter.run(&crypto, &device_socket, &device_socket, NoNetwork),
+                responder.run::<4>(),
+            )
+            .coalesce()
+            .await
+        };
+
+        let establish =
+            |passcode| Exchange::establish_pase(&controller_matter, &crypto, peer_addr, passcode);
+
+        let test = async {
+            // Another commissioner begins and leaves the device waiting for its Pake1.
+            let mut other =
+                Exchange::initiate_plaintext(controller_matter.transport(), &crypto, peer_addr)
+                    .await?;
+            other
+                .send_with(|_, wb| {
+                    wb.copy_from_slice(&PBKDF_PARAM_REQUEST)?;
+                    Ok(Some(OpCode::PBKDFParamRequest.into()))
+                })
+                .await?;
+            let answer = other.recv().await?.meta().proto_opcode;
+            assert_eq!(answer, OpCode::PBKDFParamResponse as u8);
+            other.acknowledge().await?;
+
+            for _ in 0..2 {
+                assert_eq!(
+                    establish(20202021).await.unwrap_err().code(),
+                    ErrorCode::Busy
+                );
+            }
+
+            // It gives up, and the device is free again.
+            complete_with_status(&mut other, SCStatusCodes::InvalidParameter, &[]).await?;
+            drop(other);
+
+            assert_eq!(
+                establish(31415926).await.unwrap_err().code(),
+                ErrorCode::PasscodeMismatch
+            );
+
+            establish(20202021).await.map(|_| ())
+        };
+
+        let controller_fut = run_with_transport(
+            controller_matter.run(&crypto, &controller_socket, &controller_socket, NoNetwork),
+            async {
+                let mut test = pin!(test);
+                let mut timeout = pin!(Timer::after(Duration::from_secs(30)));
+
+                match select(&mut test, &mut timeout).await {
+                    Either::First(result) => result,
+                    Either::Second(_) => panic!("PASE handshakes timed out after 30 seconds"),
+                }
+            },
+        );
+
+        run_device_controller(device_fut, controller_fut)
+            .await
+            .unwrap();
+    });
+}
+
+/// A PBKDFParamRequest: the initiator random, the session ID 1, the passcode ID 0 and no PBKDF
+/// parameters.
+const PBKDF_PARAM_REQUEST: [u8; 45] = {
+    let mut req = [0; 45];
+    let head = [0x15, 0x30, 0x01, 32];
+    let tail = [0x24, 0x02, 0x01, 0x24, 0x03, 0x00, 0x28, 0x04, 0x18];
+    let mut i = 0;
+    while i < head.len() {
+        req[i] = head[i];
+        i += 1;
+    }
+    i = 0;
+    while i < tail.len() {
+        req[head.len() + 32 + i] = tail[i];
+        i += 1;
+    }
+    req
+};
 
 async fn run_pase_handshake<C: Crypto>(
     matter: &Matter<'_>,
