@@ -76,6 +76,18 @@ const TEST_EPOCH_KEY: [u8; AEAD_CANON_KEY_LEN] = [
 /// and carries a non-zero synchronized counter.
 #[test]
 fn test_mcsp_responder() {
+    mcsp_responder(false);
+}
+
+/// The same with header privacy on what the peer sends, as the Matter SDK
+/// sends every group message: the device uncovers the header with the group
+/// key before it can tell whom the message is for.
+#[test]
+fn test_mcsp_responder_private_request() {
+    mcsp_responder(true);
+}
+
+fn mcsp_responder(privacy: bool) {
     init_env_logger();
 
     futures_lite::future::block_on(async {
@@ -117,6 +129,7 @@ fn test_mcsp_responder() {
             device_addr,
             &op_key,
             group_sess_id,
+            privacy,
             &crypto,
         );
 
@@ -232,6 +245,7 @@ async fn run_mcsp_peer<C: Crypto>(
     device_addr: Address,
     op_key: &CanonAeadKey,
     group_sess_id: u16,
+    privacy: bool,
     crypto: &C,
 ) -> Result<(), Error> {
     let mut rand = crypto.rand()?;
@@ -252,7 +266,10 @@ async fn run_mcsp_peer<C: Crypto>(
         crypto,
         op_key,
         &mut tx_buf,
-        group_sess_id,
+        GroupSession {
+            id: group_sess_id,
+            privacy,
+        },
         req_ctr,
         req_exch_id,
         McspFrame::Req { challenge },
@@ -305,7 +322,10 @@ async fn run_mcsp_peer<C: Crypto>(
         crypto,
         op_key,
         &mut ack_buf,
-        group_sess_id,
+        GroupSession {
+            id: group_sess_id,
+            privacy,
+        },
         ack_ctr,
         rsp_exch_id,
         McspFrame::Ack { ack_ctr: rsp_ctr },
@@ -322,6 +342,13 @@ async fn run_mcsp_peer<C: Crypto>(
     Ok(())
 }
 
+/// The group session the MCSP peer sends in, and whether it sends with
+/// header privacy.
+struct GroupSession {
+    id: u16,
+    privacy: bool,
+}
+
 /// A generic outgoing frame the MCSP peer emits.
 enum McspFrame {
     Req { challenge: [u8; 8] },
@@ -335,7 +362,7 @@ fn encode_mcsp_frame<'a, C: Crypto>(
     crypto: &C,
     op_key: &CanonAeadKey,
     buf: &'a mut [u8],
-    group_sess_id: u16,
+    session: GroupSession,
     ctr: u32,
     exch_id: u16,
     frame: McspFrame,
@@ -343,10 +370,11 @@ fn encode_mcsp_frame<'a, C: Crypto>(
     let mut wb = WriteBuf::new_with(buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
 
     let mut hdr = PacketHdr::new();
-    hdr.plain.sess_id = group_sess_id;
+    hdr.plain.sess_id = session.id;
     hdr.plain.ctr = ctr;
     hdr.plain.set_group_session(true);
     hdr.plain.set_control_msg(true);
+    hdr.plain.set_privacy(session.privacy);
     hdr.plain.set_src_nodeid(Some(CONTROLLER_NODE_ID));
     hdr.plain.set_dst_unicast_nodeid(Some(DEVICE_NODE_ID));
 
