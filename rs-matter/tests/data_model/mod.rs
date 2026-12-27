@@ -30,6 +30,7 @@ mod groups;
 mod grp_key_mgmt;
 mod long_reads;
 mod provisional;
+mod root_validity;
 mod subscribe;
 mod thermostat;
 mod timed_requests;

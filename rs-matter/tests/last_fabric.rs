@@ -44,7 +44,6 @@ use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::persist::{KvBlobStoreAccess, NETWORKS_KEY};
 use rs_matter::transport::session::SessionMode;
 use rs_matter::transport::MatterBuffers;
-use rs_matter::utils::epoch::UtcTime;
 use rs_matter::{Matter, MATTER_PORT};
 
 use crate::common::{init_env_logger, MemKvBlobStore};
@@ -164,7 +163,6 @@ fn removing_a_fabric_drops_a_root_staged_in_the_failsafe() -> Result<(), Error> 
         fab_idx: first,
         cat_ids: Default::default(),
     };
-    let now = UtcTime::Reliable(VALID_FOREVER.not_before as u64 * 1_000_000);
 
     matter.with_state(|state| {
         let mut buf = [0u8; 1024];
@@ -172,7 +170,7 @@ fn removing_a_fabric_drops_a_root_staged_in_the_failsafe() -> Result<(), Error> 
         state.failsafe.arm(60, 0, &case, false)?;
         state
             .failsafe
-            .add_trusted_root_cert(&crypto, now, &case, rcac, &mut buf)
+            .add_trusted_root_cert(&crypto, &case, rcac, &mut buf)
     })?;
 
     // No operational certificate uses the staged root once the second fabric
