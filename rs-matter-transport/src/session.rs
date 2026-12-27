@@ -544,13 +544,7 @@ impl Session {
         // by us, so they may collide with the local ID of a unicast session.
         let is_group = matches!(self.mode, SessionMode::Group { .. });
 
-        // The node IDs of a group message with header privacy are obfuscated
-        // at this point: such a message is never matched by them, but goes
-        // the way of the group keys, which uncovers its header first.
-        let covered = rx_plain.is_group_session() && rx_plain.is_privacy();
-
-        !covered
-            && nodeid_matches
+        nodeid_matches
             && dest_nodeid_matches
             && self.local_sess_id == rx_plain.sess_id
             && is_group == rx_plain.is_group_session()
@@ -2206,8 +2200,33 @@ impl Sessions {
             return Err(ErrorCode::Duplicate.into());
         }
 
-        // Create ephemeral group session
         let peer = packet.peer;
+
+        // A message with header privacy is not matched with a session before
+        // its header is uncovered, so one that belongs to a session of an
+        // earlier message (the ACK of a reply to it) arrives here: it goes
+        // on in that session rather than in one of its own.
+        if privacy {
+            let plain = &packet.header.plain;
+            let existing = self.sessions.iter().position(|sess| {
+                matches!(
+                    sess.mode,
+                    SessionMode::Group {
+                        fab_idx: f,
+                        group_id: g
+                    } if f == fab_idx && g == group_id
+                ) && sess.is_for_rx(&peer, plain)
+            });
+
+            if let Some(index) = existing {
+                let session = unwrap!(self.sessions.get_mut(index));
+                session.update_last_used();
+
+                return Ok((session, payload_range));
+            }
+        }
+
+        // Create ephemeral group session
         let mut rand = crypto.weak_rand()?;
 
         let session = match self.add(rand.next_u32(), false, peer, Some(src_nodeid)) {
@@ -3194,27 +3213,33 @@ mod tests {
             }
         }
 
-        /// The session of a group and its sender is found for the next plain
-        /// message by the header, and never for a private one, whose header
-        /// says nothing before it is uncovered, not even when the covered
-        /// bytes happen to read as the sender.
+        /// A private message from a sender whose session of an earlier
+        /// message is still there goes on in that session, as a plain one
+        /// does: no second session is made for it.
         #[test]
-        fn a_private_message_is_not_matched_by_its_covered_header() {
+        fn a_private_message_goes_on_in_the_session_of_its_sender() {
             let fabrics = fabrics();
             let (op_key, sess_id) = op_key(&fabrics, &EPOCH_KEYS[0]);
             let mut sessions = Sessions::new();
 
-            let mut first = message(&op_key, sess_id, GROUP, 0x4000_0000, false);
+            let mut first = message(&op_key, sess_id, GROUP, 0x4000_0000, true);
             unwrap!(receive(&mut sessions, &fabrics, &mut first));
+            assert_eq!(sessions.sessions.len(), 1);
+            let id = sessions.sessions[0].id;
 
-            let plain = message(&op_key, sess_id, GROUP, 0x4000_0001, false);
-            assert!(sessions
-                .get_for_rx(&plain.peer, &plain.header.plain)
-                .is_some());
+            let mut second = message(&op_key, sess_id, GROUP, 0x4000_0001, true);
+            unwrap!(receive(&mut sessions, &fabrics, &mut second));
+            assert_eq!(sessions.sessions.len(), 1);
+            assert_eq!(sessions.sessions[0].id, id);
 
-            let mut covered = plain.header.plain.clone();
-            covered.set_privacy(true);
-            assert!(sessions.get_for_rx(&plain.peer, &covered).is_none());
+            // The session of another group of the fabric is not taken for it
+            let mut other = message(&op_key, sess_id, GROUP, 0x4000_0002, true);
+            sessions.sessions[0].mode = SessionMode::Group {
+                fab_idx: unwrap!(NonZeroU8::new(2)),
+                group_id: OTHER_GROUP,
+            };
+            unwrap!(receive(&mut sessions, &fabrics, &mut other));
+            assert_eq!(sessions.sessions.len(), 2);
         }
 
         /// A message whose key the node does not have, or whose key set is

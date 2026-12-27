@@ -76,6 +76,18 @@ const TEST_EPOCH_KEY: [u8; AEAD_CANON_KEY_LEN] = [
 /// and carries a non-zero synchronized counter.
 #[test]
 fn test_mcsp_responder() {
+    mcsp_responder(false);
+}
+
+/// The same with header privacy on what the peer sends, as the Matter SDK
+/// sends every group message: the device uncovers the header with the group
+/// key before it can tell whom the message is for.
+#[test]
+fn test_mcsp_responder_private_request() {
+    mcsp_responder(true);
+}
+
+fn mcsp_responder(privacy: bool) {
     init_env_logger();
 
     futures_lite::future::block_on(async {
@@ -117,6 +129,7 @@ fn test_mcsp_responder() {
             device_addr,
             &op_key,
             group_sess_id,
+            privacy,
             &crypto,
         );
 
@@ -232,6 +245,7 @@ async fn run_mcsp_peer<C: Crypto>(
     device_addr: Address,
     op_key: &CanonAeadKey,
     group_sess_id: u16,
+    privacy: bool,
     crypto: &C,
 ) -> Result<(), Error> {
     let mut rand = crypto.rand()?;
@@ -255,6 +269,7 @@ async fn run_mcsp_peer<C: Crypto>(
         group_sess_id,
         req_ctr,
         req_exch_id,
+        privacy,
         McspFrame::Req { challenge },
     )?;
 
@@ -308,6 +323,7 @@ async fn run_mcsp_peer<C: Crypto>(
         group_sess_id,
         ack_ctr,
         rsp_exch_id,
+        privacy,
         McspFrame::Ack { ack_ctr: rsp_ctr },
     )?;
     socket
@@ -338,6 +354,7 @@ fn encode_mcsp_frame<'a, C: Crypto>(
     group_sess_id: u16,
     ctr: u32,
     exch_id: u16,
+    privacy: bool,
     frame: McspFrame,
 ) -> Result<&'a [u8], Error> {
     let mut wb = WriteBuf::new_with(buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
@@ -347,6 +364,7 @@ fn encode_mcsp_frame<'a, C: Crypto>(
     hdr.plain.ctr = ctr;
     hdr.plain.set_group_session(true);
     hdr.plain.set_control_msg(true);
+    hdr.plain.set_privacy(privacy);
     hdr.plain.set_src_nodeid(Some(CONTROLLER_NODE_ID));
     hdr.plain.set_dst_unicast_nodeid(Some(DEVICE_NODE_ID));
 

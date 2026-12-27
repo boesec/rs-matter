@@ -2451,7 +2451,20 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                 packet.buf.truncate(end);
             };
 
-            if let Some(session) = sessions.get_for_rx(&packet.peer, &packet.header.plain) {
+            // The message counter and the node IDs of a group message with
+            // header privacy are obfuscated at this point: no session is
+            // looked up by them. Such a message goes the way of the group
+            // keys, which uncovers its header and then finds its session.
+            let covered =
+                packet.header.plain.is_group_session() && packet.header.plain.is_privacy();
+
+            let session = if covered {
+                None
+            } else {
+                sessions.get_for_rx(&packet.peer, &packet.header.plain)
+            };
+
+            if let Some(session) = session {
                 // Found existing session: decode, indicate packet payload slice and process further
 
                 let payload_range =
