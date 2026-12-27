@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * Fix: `CSRRequest` is accepted again until `AddNOC` or `UpdateNOC`, and its new key replaces the pending one. It answered `CONSTRAINT_ERROR` from the second request on, so a commissioner could not retry
   * Fix: `CSRRequest`, `AddTrustedRootCertificate`, `AddNOC`, `UpdateNOC` and the commands of Network Commissioning answer `FAILSAFE_REQUIRED` while the fail-safe is armed for another fabric, rather than `INVALID_FABRIC_INDEX` or `FAILURE`
   * Fix: `ArmFailSafe` with 0 seconds answers `BusyWithOtherAdmin` when the fail-safe is armed for another fabric, rather than ending it
+* Fix: the domain component of a certificate's subject or issuer is an `IA5String` in the ASN.1 form of the certificate, as in X.509. It was a `UTF8String`, so the signature of such a certificate did not verify
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
