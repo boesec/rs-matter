@@ -473,6 +473,10 @@ pub(crate) struct ExchangeState {
     /// every other exchange kind.
     #[cfg(feature = "groups")]
     pub(crate) group_data_ctr: Option<u32>,
+    /// Whether the group data message of this exchange goes out with header
+    /// privacy (the `P` flag), see [`Exchange::initiate_group_with`].
+    #[cfg(feature = "groups")]
+    pub(crate) group_privacy: bool,
 }
 
 impl ExchangeState {
@@ -1133,6 +1137,13 @@ impl<'a> Exchange<'a> {
     /// replies on it. The group's security material (a `GroupKeyMap` entry
     /// plus its key set) must be provisioned on the fabric, else this fails
     /// with [`ErrorCode::NotFound`].
+    ///
+    /// The message goes out with header privacy (the `P` flag of the Security
+    /// Flags): its Message Counter, its Source Node ID and the Group ID are
+    /// obfuscated with a key derived from the group key, as the Matter SDK
+    /// and matter.js send every group message. Use
+    /// [`Exchange::initiate_group_with`] to send to members that do not read
+    /// such messages.
     #[cfg(feature = "groups")]
     pub fn initiate_group<C: Crypto, K: crate::persist::KvBlobStoreAccess>(
         node: &'a dyn TransportHost,
@@ -1140,6 +1151,24 @@ impl<'a> Exchange<'a> {
         kv: K,
         fab_idx: NonZeroU8,
         group_id: u16,
+    ) -> Result<Self, Error> {
+        Self::initiate_group_with(node, crypto, kv, fab_idx, group_id, true)
+    }
+
+    /// Like [`Exchange::initiate_group`], with the choice of header privacy.
+    ///
+    /// Without `privacy` the header of the message goes out in the clear,
+    /// which is what members read that do not know the `P` flag (rs-matter
+    /// before it read private group messages). The Matter SDK and matter.js
+    /// read both.
+    #[cfg(feature = "groups")]
+    pub fn initiate_group_with<C: Crypto, K: crate::persist::KvBlobStoreAccess>(
+        node: &'a dyn TransportHost,
+        crypto: C,
+        kv: K,
+        fab_idx: NonZeroU8,
+        group_id: u16,
+        privacy: bool,
     ) -> Result<Self, Error> {
         let transport = node.transport();
 
@@ -1194,6 +1223,7 @@ impl<'a> Exchange<'a> {
                 .ok_or(ErrorCode::NoExchange)?;
 
             exch.group_data_ctr = Some(group_data_ctr);
+            exch.group_privacy = privacy;
 
             Ok::<_, Error>(())
         })?;
