@@ -29,10 +29,11 @@ use crate::dm::{
 };
 use crate::error::{Error, ErrorCode};
 use crate::fabric::{Fabric, FabricPersist, Fabrics};
+use crate::persist::KvBlobStoreAccess;
 use crate::tlv::{Nullable, TLVArray, TLVBuilderParent, TlvError};
 use crate::utils::init::{stack_try_pin_init, Init, IntoFallibleInit};
 use crate::utils::storage::Vec;
-use crate::{with, Matter};
+use crate::{with, Matter, MatterState};
 use rs_matter_node::Transaction as _;
 
 pub use crate::dm::clusters::decl::access_control::*;
@@ -100,6 +101,25 @@ impl<'a> AclHandler<'a> {
             }
             ArrayAttributeRead::ReadNone(builder) => Ok(builder.end()?),
         }
+    }
+
+    /// Store the fabric whose ACL a write has just changed, before the
+    /// events of the change are emitted: an ACL the fabric has no room for
+    /// in its record is refused (`RESOURCE_EXHAUSTED`) and taken back, and
+    /// then there is no change to tell of.
+    fn store_changed<S: KvBlobStoreAccess>(
+        persist: &mut FabricPersist<S>,
+        state: &mut MatterState<'_>,
+        fab_idx: NonZeroU8,
+    ) -> Result<(), Error> {
+        // NOTE: Not sure this is a spec-compliant behavor:
+        // If the failsafe is armed for our fabric, we'll NOT persist the ACL changes until commissioning is complete.
+        // And we'll LOSE those changes if the failsafe times out before commissioning completes.
+        if !state.failsafe.is_armed_for(fab_idx.get()) {
+            persist.store_changed(state.fabrics, fab_idx)?;
+        }
+
+        Ok(())
     }
 
     /// For unit-testing
@@ -364,6 +384,8 @@ impl ClusterHandler for AclHandler<'_> {
                     }
 
                     self.set_acl(fabric, ArrayAttributeWrite::Replace(list))?;
+                    Self::store_changed(&mut persist, state, fab_idx)?;
+                    let fabric = state.fabrics.fabric(fab_idx)?;
 
                     let new_count = fabric.acl_iter().count();
                     let old_count = old_entries.len();
@@ -401,6 +423,8 @@ impl ClusterHandler for AclHandler<'_> {
                 ArrayAttributeWrite::Add(entry) => {
                     let old_count = fabric.acl_iter().count();
                     self.set_acl(fabric, ArrayAttributeWrite::Add(entry))?;
+                    Self::store_changed(&mut persist, state, fab_idx)?;
+                    let fabric = state.fabrics.fabric(fab_idx)?;
                     if let Some(new_entry) = fabric.acl_iter().nth(old_count) {
                         emit_acl_entry_changed(
                             &ctx,
@@ -415,6 +439,8 @@ impl ClusterHandler for AclHandler<'_> {
                 ArrayAttributeWrite::Update(index, entry) => {
                     let idx = index as usize;
                     self.set_acl(fabric, ArrayAttributeWrite::Update(index, entry))?;
+                    Self::store_changed(&mut persist, state, fab_idx)?;
+                    let fabric = state.fabrics.fabric(fab_idx)?;
                     if let Some(new_entry) = fabric.acl_iter().nth(idx) {
                         emit_acl_entry_changed(
                             &ctx,
@@ -430,6 +456,7 @@ impl ClusterHandler for AclHandler<'_> {
                     let idx = index as usize;
                     let removed = fabric.acl_iter().nth(idx).cloned();
                     self.set_acl(fabric, ArrayAttributeWrite::Remove(index))?;
+                    Self::store_changed(&mut persist, state, fab_idx)?;
                     if let Some(old_entry) = removed {
                         emit_acl_entry_changed(
                             &ctx,
@@ -441,13 +468,6 @@ impl ClusterHandler for AclHandler<'_> {
                         )?;
                     }
                 }
-            }
-
-            // NOTE: Not sure this is a spec-compliant behavor:
-            // If the failsafe is armed for our fabric, we'll NOT persist the groups changes until commissioning is complete.
-            // And we'll LOSE those changes if the failsafe times out before commissioning completes.
-            if !state.failsafe.is_armed_for(fab_idx.get()) {
-                persist.store(fabric)?;
             }
 
             Ok(())

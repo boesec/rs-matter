@@ -1388,6 +1388,86 @@ impl Fabrics {
         }
     }
 
+    /// Put the fabric with index `fab_idx` back to its record in `store`,
+    /// dropping what it is in memory.
+    ///
+    /// For a change of the fabric that cannot be stored, see
+    /// [`FabricPersist::store_changed`]. The other fabrics and their order
+    /// stay as they are.
+    ///
+    /// Returns `false`, and leaves the fabric as it is, when there is no such
+    /// fabric or no record of it.
+    ///
+    /// # Arguments
+    /// - `store`: the BLOB store to load the fabric from
+    /// - `buf`: a temporary buffer to use for loading the fabric
+    pub fn reload<S: KvBlobStore>(
+        &mut self,
+        fab_idx: NonZeroU8,
+        mut store: S,
+        buf: &mut [u8],
+    ) -> Result<bool, PersistError> {
+        let Some(index) = self
+            .fabrics
+            .iter()
+            .position(|fabric| fabric.fab_idx == fab_idx)
+        else {
+            return Ok(false);
+        };
+
+        let Some(data) = store.load(FABRIC_KEYS_START + fab_idx.get() as u16, buf)? else {
+            return Ok(false);
+        };
+
+        let record = Fabric::init_from_tlv(TLVElement::new(data));
+        let no_room = || TlvErrorCode::CapacityExceeded.into();
+
+        if !self.fabrics.is_full() {
+            // Read the record into the free place at the end, and only then
+            // let it take the place of the fabric: a record that cannot be
+            // read leaves the fabric as it is
+            self.fabrics.push_init(record, no_room)?;
+
+            let last = self.fabrics.len() - 1;
+            if unwrap!(self.fabrics.last()).fab_idx != fab_idx {
+                self.fabrics.truncate(last);
+                return Err(PersistErrorCode::InvalidValue.into());
+            }
+
+            self.fabrics.swap(index, last);
+            self.fabrics.truncate(last);
+        } else {
+            // No free place to read the record into, and a fabric is too
+            // large for the stack: the fabric goes first. Its record was
+            // written by this very code from the buffer it is read into, so
+            // it is readable unless the storage lost it; then the fabric is
+            // what it will be after the next restart, one that cannot be
+            // loaded, with its index kept reserved.
+            self.fabrics[index..].rotate_left(1);
+            self.fabrics.truncate(self.fabrics.len() - 1);
+
+            let loaded = self.fabrics.push_init(record, no_room);
+            let loaded = loaded.and_then(|_| {
+                if unwrap!(self.fabrics.last()).fab_idx == fab_idx {
+                    Ok(())
+                } else {
+                    self.fabrics.truncate(self.fabrics.len() - 1);
+                    Err(TlvErrorCode::Malformed.into())
+                }
+            });
+
+            if let Err(e) = loaded {
+                self.unloaded[fab_idx.get() as usize / 8] |= 1 << (fab_idx.get() % 8);
+
+                return Err(e.into());
+            }
+
+            self.fabrics[index..].rotate_right(1);
+        }
+
+        Ok(true)
+    }
+
     /// Whether the index `fab_idx` is taken by a fabric, loaded or not.
     fn is_taken(&self, fab_idx: u8) -> bool {
         self.unloaded[fab_idx as usize / 8] & (1 << (fab_idx % 8)) != 0
@@ -1681,6 +1761,64 @@ where
     pub fn store(&mut self, fabric: &Fabric) -> Result<(), PersistError> {
         self.0
             .store_tlv(FABRIC_KEYS_START + fabric.fab_idx().get() as u16, fabric)
+    }
+
+    /// Save the fabric with index `fab_idx`, which a command or a write has
+    /// just changed, or take the change back when the fabric no longer fits
+    /// its record.
+    ///
+    /// A fabric is stored as one record, through the buffer of the key-value
+    /// store. A fabric that has grown beyond that buffer (group tables, ACL
+    /// entries, certificates) cannot be stored, and what the peer was told is
+    /// there would be gone after the next restart. So the fabric in memory is
+    /// put back to the record stored last, and the error `NoSpace` is
+    /// returned - also when this `FabricPersist` is not strict - for the
+    /// caller to answer with (`RESOURCE_EXHAUSTED`).
+    ///
+    /// Every other failure to store is handled as by [`FabricPersist::store`]:
+    /// logged and ignored unless strict, with the change kept.
+    ///
+    /// Not for a fabric whose changes are not stored yet, e.g. under an armed
+    /// fail-safe: the record stored last is then not the state before the change.
+    pub fn store_changed(
+        &mut self,
+        fabrics: &mut Fabrics,
+        fab_idx: NonZeroU8,
+    ) -> Result<(), PersistError> {
+        let Some(fabric) = fabrics.get(fab_idx) else {
+            return Ok(());
+        };
+
+        let result = self
+            .0
+            .store_tlv_fitting(FABRIC_KEYS_START + fab_idx.get() as u16, fabric);
+
+        match result {
+            Err(e) if e.code() == PersistErrorCode::BufferTooSmall => {
+                let restored = self
+                    .0
+                    .kv()
+                    .access(|store, buf| fabrics.reload(fab_idx, store, buf));
+
+                match restored {
+                    Ok(true) => warn!(
+                        "Fabric {} no longer fits its record: the change is refused",
+                        fab_idx
+                    ),
+                    Ok(false) => error!(
+                        "Fabric {} no longer fits its record, and has no record to go back to: the change is refused but stays until the next restart",
+                        fab_idx
+                    ),
+                    Err(e) => error!(
+                        "Fabric {} no longer fits its record, and its record cannot be loaded: {:?}",
+                        fab_idx, e
+                    ),
+                }
+
+                Err(PersistErrorCode::NoSpace.into())
+            }
+            result => result,
+        }
     }
 
     /// Remove the fabric with the given index from the persistent storage.
@@ -3235,6 +3373,234 @@ pub(crate) mod tests {
         assert_eq!(fabric.groups().group_count(), 0);
         assert_eq!(fabric.groups().key_set_iter().count(), 0);
         assert_eq!(fabric.groups().key_map_iter().count(), 0);
+    }
+
+    /// An ACL entry of some size, to make a fabric grow by.
+    fn acl_entry(subject: u64) -> AclEntry {
+        let mut entry = AclEntry::new(None, Privilege::OPERATE, AuthMode::Case);
+        entry.add_subject(subject).unwrap();
+        entry
+            .add_target(Target::new(Some(1), Some(6), None))
+            .unwrap();
+        entry
+    }
+
+    /// The record of the fabric `fab_idx` in `store`.
+    fn record(store: &MemKvBlobStore, fab_idx: NonZeroU8) -> std::vec::Vec<u8> {
+        store
+            .get(FABRIC_KEYS_START + fab_idx.get() as u16)
+            .expect("the fabric has no record")
+    }
+
+    /// `count` fabrics, stored in `store`, and an access to `store` whose
+    /// buffer has room for the record of fabric `fab_idx` as it is and
+    /// `spare` bytes more.
+    fn stored_fabrics(
+        count: usize,
+        store: &MemKvBlobStore,
+        fab_idx: NonZeroU8,
+        spare: usize,
+    ) -> (Fabrics, MemKv) {
+        let crypto = test_only_crypto();
+        let mut fabrics = Fabrics::new();
+        for i in 0..count as u64 {
+            add_fabric(&crypto, &mut fabrics, 0x100 + i, 0x200 + i);
+        }
+        fabrics.update_label(fab_idx, "kitchen").unwrap();
+
+        store_all(&fabrics, &MemKv::new(store.clone()));
+
+        let len = record(store, fab_idx).len() + spare;
+
+        (fabrics, MemKv::with_buf_len(store.clone(), len))
+    }
+
+    /// A changed fabric that fits its record is stored.
+    #[test]
+    fn store_changed_stores_a_fabric_that_fits() {
+        let store = MemKvBlobStore::default();
+        let (mut fabrics, kv) = stored_fabrics(2, &store, idx(2), 64);
+
+        let before = record(&store, idx(2));
+        fabrics
+            .get_mut(idx(2))
+            .unwrap()
+            .acl_add(acl_entry(0x99))
+            .unwrap();
+
+        FabricPersist::new(&kv)
+            .store_changed(&mut fabrics, idx(2))
+            .unwrap();
+
+        assert_ne!(record(&store, idx(2)), before);
+        let loaded = load_all(&MemKv::new(store));
+        assert_same_fabric(
+            loaded.get(idx(2)).unwrap(),
+            fabrics.get(idx(2)).unwrap(),
+        );
+        assert_eq!(loaded.get(idx(2)).unwrap().acl().len(), 2);
+    }
+
+    /// A changed fabric that no longer fits its record is refused, strict or
+    /// not: its record stays, and the fabric in memory goes back to it, so
+    /// that the node is what it will be after a restart.
+    #[test]
+    fn store_changed_takes_back_a_change_that_does_not_fit() {
+        for strict in [false, true] {
+            let store = MemKvBlobStore::default();
+            let (mut fabrics, kv) = stored_fabrics(3, &store, idx(2), 8);
+
+            let before = record(&store, idx(2));
+
+            {
+                let fabric = fabrics.get_mut(idx(2)).unwrap();
+                fabric.acl_add(acl_entry(0x99)).unwrap();
+                assert_eq!(fabric.acl().len(), 2);
+            }
+
+            let mut persist = if strict {
+                FabricPersist::strict(&kv)
+            } else {
+                FabricPersist::new(&kv)
+            };
+            let err = persist.store_changed(&mut fabrics, idx(2)).unwrap_err();
+            assert_eq!(err.code(), PersistErrorCode::NoSpace);
+
+            assert_eq!(record(&store, idx(2)), before);
+
+            let stored = load_all(&MemKv::new(store.clone()));
+            assert_eq!(
+                fabrics.iter().map(Fabric::fab_idx).collect::<std::vec::Vec<_>>(),
+                [idx(1), idx(2), idx(3)],
+                "the fabrics keep their order"
+            );
+            for fab_idx in [idx(1), idx(2), idx(3)] {
+                assert_same_fabric(
+                    fabrics.get(fab_idx).unwrap(),
+                    stored.get(fab_idx).unwrap(),
+                );
+            }
+            assert_eq!(fabrics.get(idx(2)).unwrap().acl().len(), 1);
+            assert_eq!(fabrics.get(idx(2)).unwrap().label(), "kitchen");
+
+            // A change that fits is taken afterwards
+            fabrics.update_label(idx(2), "kitchen2").unwrap();
+            persist.store_changed(&mut fabrics, idx(2)).unwrap();
+            assert_ne!(record(&store, idx(2)), before);
+        }
+    }
+
+    /// The same with a full table of fabrics, in which there is no free
+    /// place to read the record into: whichever fabric it is, it goes back
+    /// to its record and the others keep their places.
+    #[test]
+    fn store_changed_takes_back_a_change_in_a_full_table() {
+        let all: std::vec::Vec<_> = (1..=MAX_FABRICS as u8).map(idx).collect();
+
+        for changed in all.iter().copied() {
+            let store = MemKvBlobStore::default();
+            let (mut fabrics, kv) = stored_fabrics(MAX_FABRICS, &store, changed, 8);
+
+            fabrics
+                .get_mut(changed)
+                .unwrap()
+                .acl_add(acl_entry(0x99))
+                .unwrap();
+
+            let err = FabricPersist::new(&kv)
+                .store_changed(&mut fabrics, changed)
+                .unwrap_err();
+            assert_eq!(err.code(), PersistErrorCode::NoSpace);
+
+            let stored = load_all(&MemKv::new(store.clone()));
+            assert_eq!(
+                fabrics.iter().map(Fabric::fab_idx).collect::<std::vec::Vec<_>>(),
+                all
+            );
+            for fab_idx in all.iter().copied() {
+                assert_same_fabric(
+                    fabrics.get(fab_idx).unwrap(),
+                    stored.get(fab_idx).unwrap(),
+                );
+            }
+            assert_eq!(fabrics.get(changed).unwrap().acl().len(), 1);
+        }
+    }
+
+    /// A fabric without a record has nothing to go back to: the change is
+    /// refused all the same and stays in memory.
+    #[test]
+    fn store_changed_without_a_record_keeps_the_fabric() {
+        let store = MemKvBlobStore::default();
+        let (mut fabrics, kv) = stored_fabrics(2, &store, idx(1), 8);
+
+        FabricPersist::new(&kv).remove(idx(1)).unwrap();
+
+        fabrics
+            .get_mut(idx(1))
+            .unwrap()
+            .acl_add(acl_entry(0x99))
+            .unwrap();
+
+        let err = FabricPersist::new(&kv)
+            .store_changed(&mut fabrics, idx(1))
+            .unwrap_err();
+        assert_eq!(err.code(), PersistErrorCode::NoSpace);
+
+        assert_eq!(fabrics.get(idx(1)).unwrap().acl().len(), 2);
+        assert_eq!(fabrics.iter().count(), 2);
+    }
+
+    /// A record that is not the one of the fabric - the storage has mixed
+    /// them up - does not take its place.
+    #[test]
+    fn reload_refuses_the_record_of_another_fabric() {
+        let store = MemKvBlobStore::default();
+        let (mut fabrics, kv) = stored_fabrics(2, &store, idx(1), 64);
+
+        // The record of fabric 2 under the key of fabric 1
+        let other = record(&store, idx(2));
+        kv.access(|kv, buf| kv.store(FABRIC_KEYS_START + 1, &other, buf))
+            .unwrap();
+
+        let err = kv
+            .access(|kv, buf| fabrics.reload(idx(1), kv, buf))
+            .unwrap_err();
+        assert_eq!(err.code(), PersistErrorCode::InvalidValue);
+
+        assert_eq!(
+            fabrics.iter().map(Fabric::fab_idx).collect::<std::vec::Vec<_>>(),
+            [idx(1), idx(2)]
+        );
+        assert_eq!(fabrics.get(idx(1)).unwrap().label(), "kitchen");
+
+        // No such fabric, and nothing happens
+        assert!(!kv
+            .access(|kv, buf| fabrics.reload(idx(7), kv, buf))
+            .unwrap());
+    }
+
+    /// With a full table the fabric makes room for its record first. A
+    /// record that cannot be read then leaves the node without the fabric,
+    /// as after a restart: the others stay, and the index is not given to
+    /// another fabric.
+    #[test]
+    fn reload_of_an_unreadable_record_in_a_full_table_drops_the_fabric() {
+        let store = MemKvBlobStore::default();
+        let (mut fabrics, kv) = stored_fabrics(MAX_FABRICS, &store, idx(1), 64);
+
+        kv.access(|kv, buf| kv.store(FABRIC_KEYS_START + 1, &[0xff, 0xff], buf))
+            .unwrap();
+
+        assert!(kv
+            .access(|kv, buf| fabrics.reload(idx(1), kv, buf))
+            .is_err());
+
+        assert_eq!(
+            fabrics.iter().map(Fabric::fab_idx).collect::<std::vec::Vec<_>>(),
+            (2..=MAX_FABRICS as u8).map(idx).collect::<std::vec::Vec<_>>()
+        );
+        assert!(fabrics.is_taken(1));
     }
 
     #[cfg(feature = "groups")]

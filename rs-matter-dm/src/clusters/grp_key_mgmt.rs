@@ -282,7 +282,9 @@ impl ClusterHandler for GrpKeyMgmtHandler<'_> {
             // If the failsafe is armed for our fabric, we'll NOT persist the group key changes until commissioning is complete.
             // And we'll LOSE those changes if the failsafe times out before commissioning completes.
             if !state.failsafe.is_armed_for(fab_idx.get()) {
-                persist.store(fabric)?;
+                // A map the fabric has no room for in its record is refused
+                // (`RESOURCE_EXHAUSTED`) and taken back
+                persist.store_changed(state.fabrics, fab_idx)?;
             }
 
             self.matter.transport().notify_groups_changed();
@@ -445,7 +447,9 @@ impl ClusterHandler for GrpKeyMgmtHandler<'_> {
             // If the failsafe is armed for our fabric, we'll NOT persist the group key changes until commissioning is complete.
             // And we'll LOSE those changes if the failsafe times out before commissioning completes.
             if !state.failsafe.is_armed_for(fab_idx.get()) {
-                persist.store(fabric)?;
+                // A key set the fabric has no room for in its record is
+                // refused (`RESOURCE_EXHAUSTED`) and taken back
+                persist.store_changed(state.fabrics, fab_idx)?;
             }
 
             self.matter.transport().notify_groups_changed();
