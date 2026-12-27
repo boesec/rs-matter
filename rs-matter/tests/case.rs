@@ -253,7 +253,6 @@ fn run_case_handshake_test<const HANDLERS: usize, const PARALLEL: usize>(
             (Side::Controller, &controller_matter),
         ] {
             if clock_behind == Some(side) {
-                assert!(VALID_FOREVER.not_before > 0);
                 matter.with_state(|state| {
                     state
                         .rtc

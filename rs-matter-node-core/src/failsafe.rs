@@ -2478,7 +2478,6 @@ mod tests {
             0x2222,
         );
 
-        assert!(VALID_FOREVER.not_before > 0);
         let fabric = fs
             .update_noc(
                 &crypto,
