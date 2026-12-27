@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* Fix: a command or a write for a group reaches every member endpoint of the group. The statuses nobody is sent used to fill the message buffer, so a group of more than about 50 endpoints stopped in the middle with `NoSpace`
+* New: group tables of 8, 16, 32, 64, 100 and 128 endpoints per group, `max-group-endpoints-per-fabric-*`
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
