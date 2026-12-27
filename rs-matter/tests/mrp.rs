@@ -36,6 +36,8 @@
 //!   without ever receiving an application message;
 //! - requests beyond the device's handlers are dropped without an ack and
 //!   retransmitted, so they do not hold up the acks the busy handlers wait for;
+//! - so is a request beyond the exchanges of its session, which keeps the session and the
+//!   requests under way, however much the peer sends before it retransmits the request;
 //! - so are the reports of many devices which arrive all at once at a controller
 //!   with the default number of handlers, and every report is answered;
 //! - a peer which acknowledges, calls `Exchange::flush` and then blocks the
@@ -85,7 +87,9 @@ use rs_matter::transport::network::{
     Address, NetworkReceive, NetworkSend, NoNetwork, MAX_RX_PACKET_SIZE, MAX_TX_PACKET_SIZE,
 };
 use rs_matter::transport::packet::PacketHdr;
-use rs_matter::transport::session::{NocCatIds, PeerMrpParams, ReservedSession, SessionMode};
+use rs_matter::transport::session::{
+    NocCatIds, PeerMrpParams, ReservedSession, SessionMode, MAX_EXCHANGES,
+};
 use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::futures::{join_array, select, select3, Coalesce, Either, Either3};
 use rs_matter::utils::storage::{self, ParseBuf, WriteBuf};
@@ -1230,6 +1234,172 @@ fn test_requests_beyond_the_handlers_are_retransmitted() {
             "the requests beyond the handler should have been retransmitted"
         );
     });
+}
+
+/// An exchange handler which answers every message of the exchange until the peer ends it
+/// with a `StatusResponse`, and so keeps the exchange for as long as the peer wants. It
+/// counts the exchanges.
+struct EchoHandler<'a>(&'a Cell<usize>);
+
+impl ExchangeHandler for EchoHandler<'_> {
+    async fn handle(&self, mut exchange: Exchange<'_>) -> Result<(), Error> {
+        self.0.set(self.0.get() + 1);
+
+        loop {
+            let last = exchange.recv().await?.meta().proto_opcode == OpCode::StatusResponse as u8;
+
+            exchange
+                .send(
+                    MessageMeta::new(PROTO_ID_INTERACTION_MODEL, OpCode::ReportData as u8, true),
+                    &[0x15, 0x18], // An empty TLV structure
+                )
+                .await?;
+
+            if last {
+                break Ok(());
+            }
+        }
+    }
+}
+
+/// Send a message with `opcode` to an `EchoHandler` and wait for its answer.
+async fn echo(exchange: &mut Exchange<'_>, opcode: OpCode) -> Result<(), Error> {
+    exchange
+        .send(
+            MessageMeta::new(PROTO_ID_INTERACTION_MODEL, opcode as u8, true),
+            &[0x15, 0x18], // An empty TLV structure
+        )
+        .await?;
+
+    let answer = exchange.recv().await?.meta().proto_opcode;
+    assert_eq!(answer, OpCode::ReportData as u8);
+
+    Ok(())
+}
+
+/// A request beyond the exchanges of its session, while the client sends `rounds` messages
+/// on one which is under way. The session and the exchanges under way must not suffer, and
+/// the request must be served once, when an exchange is free.
+fn run_exchange_overflow(rounds: usize) {
+    init_env_logger();
+
+    spawn_with_large_stack(move || {
+        let device = new_matter();
+        let client = new_matter();
+
+        install_session(&device, DEVICE_NODE_ID, CLIENT_NODE_ID);
+        install_session(&client, CLIENT_NODE_ID, DEVICE_NODE_ID);
+
+        let served = Cell::new(0);
+        let responder = Responder::new("echo", EchoHandler(&served), &device, 0);
+
+        let device_stats = LinkStats::new(DEVICE_NODE_ID);
+        let client_stats = LinkStats::new(CLIENT_NODE_ID);
+
+        let session = || {
+            device.with_state(|state| {
+                state
+                    .sessions
+                    .iter()
+                    .next()
+                    .map(|session| (session.id(), session.is_expired()))
+            })
+        };
+        let session_before = session();
+
+        futures_lite::future::block_on(run_link(
+            &device,
+            &client,
+            (LossMode::Reliable, &device_stats),
+            (LossMode::Reliable, &client_stats),
+            // A handler for every exchange: they are not what the request waits for
+            responder.run::<{ MAX_EXCHANGES + 1 }>(),
+            async {
+                // The client has no more exchanges than the device. So that it can open
+                // one too many, the device holds one of its own.
+                let device_exchange = Exchange::initiate(
+                    &device,
+                    test_only_crypto(),
+                    NonZeroU8::new(1).unwrap(),
+                    CLIENT_NODE_ID,
+                )
+                .await?;
+
+                let mut under_way = Vec::new();
+                for _ in 0..MAX_EXCHANGES - 1 {
+                    let mut exchange = initiate_exchange(&client).await?;
+                    echo(&mut exchange, OpCode::ReadRequest).await?;
+                    under_way.push(exchange);
+                }
+                assert_eq!(served.get(), MAX_EXCHANGES - 1);
+
+                let mut request = pin!(async {
+                    let mut exchange = initiate_exchange(&client).await?;
+                    echo(&mut exchange, OpCode::StatusResponse).await?;
+                    exchange.acknowledge().await
+                });
+
+                let mut others = pin!(async {
+                    // Wait for the request to be on its way
+                    let offered = client_stats.offered.get();
+                    while client_stats.offered.get() == offered {
+                        Timer::after(Duration::from_millis(1)).await;
+                    }
+
+                    for _ in 0..rounds {
+                        echo(&mut under_way[0], OpCode::ReadRequest).await?;
+                    }
+
+                    // The request came once more and still found no exchange
+                    while client_stats.retransmissions.get() == 0 {
+                        Timer::after(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(served.get(), MAX_EXCHANGES - 1);
+
+                    for mut exchange in under_way {
+                        echo(&mut exchange, OpCode::StatusResponse).await?;
+                        exchange.acknowledge().await?;
+                    }
+
+                    Ok::<_, Error>(())
+                });
+
+                // Polls the request first, so that it goes out before the others go on
+                let results = match select(&mut request, &mut others).await {
+                    Either::First(result) => {
+                        panic!("The request ended before an exchange was free: {result:?}")
+                    }
+                    Either::Second(result) => (result, request.await),
+                };
+
+                results.0.expect("an exchange under way was cut off");
+                results.1.expect("the request was not served");
+
+                drop(device_exchange);
+
+                Ok(())
+            },
+        ))
+        .unwrap();
+
+        assert_eq!(served.get(), MAX_EXCHANGES, "every request is served once");
+        assert_eq!(session(), session_before, "the session was replaced");
+    });
+}
+
+/// A request which finds all exchanges of its session in use is dropped without an ack,
+/// and served when the client retransmits it once an exchange is free.
+#[test]
+fn test_request_beyond_the_exchanges_of_a_session_is_retransmitted() {
+    run_exchange_overflow(1);
+}
+
+/// As above, but the client sends so many messages before it retransmits the request that
+/// its counter is far behind the replay window. It must not be taken for a duplicate, which
+/// would be acknowledged and never served.
+#[test]
+fn test_request_beyond_the_exchanges_of_a_session_leaves_the_window() {
+    run_exchange_overflow(100);
 }
 
 /// The devices of `test_simultaneous_reports_of_many_devices`: as many as the

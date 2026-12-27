@@ -15,12 +15,19 @@
  *    limitations under the License.
  */
 
-#[cfg(feature = "groups")]
 use crate::utils::storage::Vec;
 
 /// How many counters before the maximum one the state keeps track of
 /// (`MSG_COUNTER_WINDOW_SIZE` in the spec)
 const MSG_RX_STATE_BITMAP_LEN: u32 = 32;
+
+/// How many counters of messages given back with `RxCtrState::unreceive` the state remembers
+const MAX_UNRECEIVED: usize = 8;
+
+/// How far behind the maximum counter the retransmission of a message given back with
+/// `RxCtrState::unreceive` is still accepted. A busy peer sends far more than
+/// `MSG_RX_STATE_BITMAP_LEN` messages before it retransmits one.
+const MAX_UNRECEIVED_AGE: u32 = 1024;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -30,6 +37,9 @@ pub struct RxCtrState {
     /// Whether `max_ctr` reflects a counter actually received from the peer.
     /// Until then, the first message received seeds the state.
     synced: bool,
+    /// The counters given back with `unreceive`, oldest first, whose messages have not
+    /// arrived again.
+    unreceived: Vec<u32, MAX_UNRECEIVED>,
 }
 
 impl RxCtrState {
@@ -40,6 +50,7 @@ impl RxCtrState {
             max_ctr,
             ctr_bitmap: u32::MAX,
             synced: true,
+            unreceived: Vec::new(),
         }
     }
 
@@ -50,6 +61,7 @@ impl RxCtrState {
             max_ctr: 0,
             ctr_bitmap: u32::MAX,
             synced: false,
+            unreceived: Vec::new(),
         }
     }
 
@@ -80,6 +92,30 @@ impl RxCtrState {
         }
     }
 
+    /// Take back the reception of the message with counter `msg_ctr`, which is dropped as if
+    /// the network had lost it. `before` is the state from before `post_recv`.
+    ///
+    /// The retransmission of the message is then received as a new message - once, as any
+    /// other message. That holds even if the peer sent so many messages in the meantime that
+    /// the counter left the window: the spec takes every counter behind the window as seen
+    /// because the receiver does not know better, but here it does. No replay gets through:
+    /// the message was never handled.
+    ///
+    /// Only valid while no other message was received since.
+    pub fn unreceive(&mut self, before: &Self, msg_ctr: u32) {
+        self.clone_from(before);
+
+        if !self.unreceived.contains(&msg_ctr) {
+            if self.unreceived.is_full() {
+                // The peer has likely given up on the oldest one, or gets it through while
+                // it is in the window
+                self.unreceived.remove(0);
+            }
+
+            let _ = self.unreceived.push(msg_ctr);
+        }
+    }
+
     /// Receive a message and update RX state accordingly.
     ///
     /// The method will return `false` if the message is detected to be duplicate, and therefore,
@@ -91,6 +127,18 @@ impl RxCtrState {
     /// - `true` (group): modular comparison — a counter is forward
     ///   iff `(msg_ctr - max_ctr) mod 2^32` falls in `[1, 2^31 - 1]`, otherwise behind.
     pub fn post_recv(&mut self, msg_ctr: u32, is_encrypted: bool, with_rollover: bool) -> bool {
+        let unreceived = self.unreceived.iter().position(|ctr| *ctr == msg_ctr);
+        if let Some(index) = unreceived {
+            // From now on the message is a duplicate as any other
+            self.unreceived.remove(index);
+        }
+
+        self.post_recv_window(msg_ctr, is_encrypted, with_rollover)
+            || unreceived.is_some() && self.max_ctr.wrapping_sub(msg_ctr) <= MAX_UNRECEIVED_AGE
+    }
+
+    /// As `post_recv`, going by the window alone.
+    fn post_recv_window(&mut self, msg_ctr: u32, is_encrypted: bool, with_rollover: bool) -> bool {
         if !self.synced {
             // First message from the peer: synchronize to its counter
             self.max_ctr = msg_ctr;
@@ -313,6 +361,63 @@ mod tests {
         let mut s = RxCtrState::new_unsynced();
         assert_ndup(s.post_recv(101, NOT_ENCRYPTED, false));
         assert_ndup(s.post_recv(100 - W, NOT_ENCRYPTED, false));
+    }
+
+    /// A message given back is new when it arrives again, once, both in the window and once
+    /// the counters which arrived meanwhile left it behind.
+    #[test]
+    fn unreceived_is_new_once() {
+        const W: u32 = super::MSG_RX_STATE_BITMAP_LEN;
+
+        for later in [0, 1, W, W + 1, 3 * W, super::MAX_UNRECEIVED_AGE] {
+            let mut s = RxCtrState::new_unsynced();
+            assert_ndup(s.post_recv(99, ENCRYPTED, false));
+
+            // Dropped twice: the first retransmission finds no room either
+            for _ in 0..2 {
+                let before = s.clone();
+                assert_ndup(s.post_recv(100, ENCRYPTED, false));
+                s.unreceive(&before, 100);
+            }
+
+            for ctr in 101..=100 + later {
+                assert_ndup(s.post_recv(ctr, ENCRYPTED, false));
+            }
+
+            assert_ndup(s.post_recv(100, ENCRYPTED, false));
+            assert_dup(s.post_recv(100, ENCRYPTED, false));
+            assert_dup(s.post_recv(99, ENCRYPTED, false));
+        }
+    }
+
+    /// A message given back is not accepted for ever, and only so many are remembered:
+    /// those given back last.
+    #[test]
+    fn unreceived_is_bounded() {
+        const N: u32 = super::MAX_UNRECEIVED as u32;
+        const AGE: u32 = super::MAX_UNRECEIVED_AGE;
+
+        let unreceive = |s: &mut RxCtrState, ctr| {
+            let before = s.clone();
+            assert_ndup(s.post_recv(ctr, ENCRYPTED, false));
+            s.unreceive(&before, ctr);
+        };
+
+        let mut s = RxCtrState::new_unsynced();
+        unreceive(&mut s, 100);
+        assert_ndup(s.post_recv(101 + AGE, ENCRYPTED, false));
+        assert_dup(s.post_recv(100, ENCRYPTED, false));
+        assert!(s.unreceived.is_empty());
+
+        let mut s = RxCtrState::new_unsynced();
+        for ctr in 100..=100 + N {
+            unreceive(&mut s, ctr);
+        }
+        assert_ndup(s.post_recv(500, ENCRYPTED, false));
+        assert_dup(s.post_recv(100, ENCRYPTED, false));
+        for ctr in 101..=100 + N {
+            assert_ndup(s.post_recv(ctr, ENCRYPTED, false));
+        }
     }
 
     /// When a counter jumps past the window - forward, or back as from a rebooted peer -
