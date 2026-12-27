@@ -21,11 +21,11 @@ use core::cell::Cell;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
 
-use crate::acl::AclEntry;
+use crate::acl::{Accessor, AclEntry};
 use crate::attest::DeviceAttestation;
 use crate::cert::CertRef;
 use crate::crypto::{CanonPkcSignature, Crypto, SigningSecretKey, PKC_CANON_PUBLIC_KEY_LEN};
-use crate::dm::clusters::acl::{emit_acl_entry_changed, ChangeTypeEnum};
+use crate::dm::clusters::acl::{emit_acl_entry_changed, event_admin, ChangeTypeEnum};
 use crate::dm::clusters::gen_comm::GenCommHandler;
 use crate::dm::{ArrayAttributeRead, Cluster, Dataver, InvokeContext, ReadContext};
 use crate::error::{Error, ErrorCode};
@@ -571,14 +571,17 @@ impl ClusterHandler for NocHandler<'_> {
         ctx.notify_own_cluster_changed();
 
         // Emit the `AccessControlEntryChanged` event for the auto-created admin
-        // entry. AddNOC happens over PASE during commissioning, so per Matter
-        // Core spec the event has `adminNodeID = null` and
-        // `adminPasscodeID = 0`.
+        // entry. It names who sent the command: the commissioner by its passcode
+        // over PASE, or the administrator that adds a further fabric by its node
+        // ID over CASE.
         if let (Some(fab_idx), Some(entry)) = (added_fab_idx, &admin_acl_entry) {
+            let accessor = Accessor::for_operation(&ctx, self.matter)?;
+            let (admin_node_id, admin_passcode_id) = event_admin(&accessor);
+
             emit_acl_entry_changed(
                 &ctx,
-                crate::tlv::Nullable::none(),
-                crate::tlv::Nullable::some(0u16),
+                admin_node_id,
+                admin_passcode_id,
                 ChangeTypeEnum::Added,
                 entry,
                 fab_idx,
