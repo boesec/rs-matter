@@ -17,10 +17,7 @@
 
 //! # D-Bus interface proxy for: `org.bluez.HealthDevice1`
 
-use zbus::{
-    proxy,
-    zvariant::{ObjectPath, OwnedObjectPath},
-};
+use zbus::{proxy, ObjectPath, OwnedObjectPath};
 
 #[proxy(interface = "org.bluez.HealthDevice1", assume_defaults = true)]
 pub trait HealthDevice {

@@ -19,7 +19,7 @@
 
 #![allow(clippy::type_complexity)]
 
-use zbus::{proxy, zvariant::OwnedObjectPath};
+use zbus::{proxy, OwnedObjectPath};
 
 #[proxy(
     interface = "org.freedesktop.Avahi.Server2",

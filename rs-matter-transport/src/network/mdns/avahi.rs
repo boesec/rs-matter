@@ -28,8 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures_lite::{Stream, StreamExt};
 
-use zbus::zvariant::{ObjectPath, OwnedObjectPath};
-use zbus::{Connection, Proxy};
+use zbus::{Connection, ObjectPath, OwnedObjectPath, Proxy};
 
 use crate::error::Error;
 use crate::network::mdns::{DottedName, MdnsRemoteService};
@@ -287,7 +286,7 @@ impl AvahiMdns {
                 .service_browser_prepare(AVAHI_IF_UNSPEC, AVAHI_PROTO_UNSPEC, service_type, "", 0)
                 .await?;
             let browser = ServiceBrowserProxy::builder(connection)
-                .path(browser_path)?
+                .path(browser_path)
                 .build()
                 .await?;
 
@@ -381,7 +380,7 @@ impl AvahiMdns {
                 .service_browser_prepare(AVAHI_IF_UNSPEC, AVAHI_PROTO_UNSPEC, &service_type, "", 0)
                 .await?;
             let browser = ServiceBrowserProxy::builder(connection)
-                .path(browser_path)?
+                .path(browser_path)
                 .build()
                 .await?;
 
@@ -493,7 +492,7 @@ impl AvahiMdns {
         let path = avahi.entry_group_new().await?;
 
         let group = EntryGroupProxy::builder(&self.connection)
-            .path(path.clone())?
+            .path(path.clone())
             .build()
             .await?;
 
@@ -565,7 +564,7 @@ impl AvahiMdns {
 
     async fn deregister(&self, path: ObjectPath<'_>) -> Result<(), Error> {
         let group = EntryGroupProxy::builder(&self.connection)
-            .path(path)?
+            .path(path)
             .build()
             .await?;
 
@@ -629,7 +628,7 @@ impl ResolvedService {
             )
             .await?;
         let browser = RecordBrowserProxy::builder(connection)
-            .path(browser_path)?
+            .path(browser_path)
             .build()
             .await?;
 
