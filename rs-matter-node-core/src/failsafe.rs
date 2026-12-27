@@ -17,7 +17,7 @@
 
 use core::num::NonZeroU8;
 
-use crate::cert::{CertError, CertRef, MAX_CERT_TLV_LEN};
+use crate::cert::{CertError, CertRef, ChainCert, ValidityBound, MAX_CERT_TLV_LEN};
 use crate::crypto::{
     CanonAeadKeyRef, CanonPkcSecretKey, CanonPkcSecretKeyRef, Crypto, CryptoError, PublicKey,
     SecretKey, SigningSecretKey, PKC_SECRET_KEY_ZEROED,
@@ -616,7 +616,7 @@ impl FailSafe {
         // Its validity period is not looked at here, as in CHIP's
         // `ValidateChipRCAC`: it is valid at its installation by definition,
         // and the clock of the commissioner that has just made it can be ahead
-        // of ours. `AddNOC` and CASE check it as part of the chain.
+        // of ours. CASE checks it as part of the chain.
         {
             let root_ref = CertRef::new(TLVElement::new(root_ca));
             root_ref
@@ -744,8 +744,7 @@ impl FailSafe {
             // signature verification (or that doesn't chain back to the
             // staged root) is reported as `kInvalidNOC` cluster status per
             // Matter Core spec (`UpdateNOC`).
-            Self::validate_certs(&crypto, time, &noc_ref, icac_ref.as_ref(), &root_ref, buf)
-                .map_err(|_| FailSafeErrorCode::InvalidNoc)?;
+            Self::validate_certs(&crypto, time, &noc_ref, icac_ref.as_ref(), &root_ref, buf)?;
 
             // The NOC's public key must match the public key derived from
             // the most recent `CSRRequest(isForUpdateNOC=true)` (Matter
@@ -923,6 +922,9 @@ impl FailSafe {
     /// Check that a NOC is acceptable for a new fabric: the chain verifies
     /// against `root_ca`, the NOC public key matches `secret_key`, and no
     /// existing fabric has the same fabric ID under the same root.
+    ///
+    /// The validity periods of the chain are not checked; one that does not
+    /// include `time` is logged.
     #[allow(clippy::too_many_arguments)]
     pub fn check_new_noc<C: Crypto>(
         crypto: &C,
@@ -942,8 +944,7 @@ impl FailSafe {
         // signature verification (or that doesn't chain back to the
         // staged root) is reported as `kInvalidNOC` cluster status per
         // Matter Core spec (`AddNOC`).
-        Self::validate_certs(crypto, time, &noc_ref, icac_ref.as_ref(), &root_ref, buf)
-            .map_err(|_| FailSafeErrorCode::InvalidNoc)?;
+        Self::validate_certs(crypto, time, &noc_ref, icac_ref.as_ref(), &root_ref, buf)?;
 
         // The NOC's public key must match the public key derived from
         // the most recent `CSRRequest` (Matter Core spec).
@@ -978,29 +979,57 @@ impl FailSafe {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Verify the chain of a new NOC, and log what is wrong with it.
+    ///
+    /// The validity periods are not checked, as in CHIP's
+    /// `FabricTable::ValidateIncomingNOCChain`: the certificates are valid at their
+    /// installation by definition, and the clock of the commissioner that has just made
+    /// them can be ahead of ours. CASE checks them. If it refuses the commissioner for
+    /// that reason, the fail-safe expires; the log says so in advance.
     fn validate_certs<C: Crypto>(
-        crypto: C,
+        crypto: &C,
         time: UtcTime,
         noc: &CertRef,
         icac: Option<&CertRef>,
         root: &CertRef,
         buf: &mut [u8],
-    ) -> Result<(), FailSafeError> {
-        let mut verifier = noc.verify_chain_start(crypto, time);
+    ) -> Result<(), FailSafeErrorCode> {
+        noc.verify_new_chain(crypto, icac, root, buf)
+            .map_err(|refusal| {
+                info!(
+                    "NOC chain refused: the {} does not pass the check \"{}\" ({:?})",
+                    refusal.cert.as_str(),
+                    refusal.check.as_str(),
+                    refusal.error.code()
+                );
 
-        if let Some(icac) = icac {
-            // If ICAC is present handle it. Reject the case where the
-            // commissioner re-uses the RCAC as the ICAC:
-            // the spec requires the ICAC to be a separate CA cert
-            // (i.e. not self-signed).
-            if icac.is_self_signed()? {
-                return Err(FailSafeErrorCode::InvalidNoc.into());
+                FailSafeErrorCode::InvalidNoc
+            })?;
+
+        for (name, cert) in [
+            (ChainCert::Noc, Some(noc)),
+            (ChainCert::Icac, icac),
+            (ChainCert::Root, Some(root)),
+        ] {
+            // The verification has read the period of each of them
+            let outside = cert.and_then(|cert| cert.outside_validity(time).ok().flatten());
+
+            match outside {
+                Some((ValidityBound::NotBefore, secs)) => info!(
+                    "The {} is accepted, but is not valid yet: NotBefore is {}s after our time",
+                    name.as_str(),
+                    secs
+                ),
+                Some((ValidityBound::NotAfter, secs)) => info!(
+                    "The {} is accepted, but has expired: NotAfter is {}s before our time",
+                    name.as_str(),
+                    secs
+                ),
+                None => (),
             }
-            verifier = verifier.add_cert(icac, buf)?;
         }
 
-        Ok(verifier.add_cert(root, buf)?.finalise(buf)?)
+        Ok(())
     }
 
     fn get_case_fab_idx(session_mode: &SessionMode) -> Result<NonZeroU8, FailSafeError> {
@@ -1111,8 +1140,8 @@ mod tests {
     use crate::dm::ROOT_ENDPOINT_ID;
     use crate::dm::{ClusterId, EndptId};
     use crate::fabric::tests::{
-        add_fabric, mint_icac, mint_noc, mint_noc_for_pubkey, mint_rcac, pubkey_of, TestRcac,
-        TEST_IPK,
+        add_fabric, mint_icac, mint_icac_for_key, mint_noc, mint_noc_for_pubkey, mint_rcac,
+        pubkey_of, TestRcac, TEST_IPK,
     };
     use crate::fabric::{FabricErrorCode, FabricPersist, Fabrics, MAX_FABRICS};
     use crate::persist::{MemKv, MemKvBlobStore};
@@ -2032,6 +2061,44 @@ mod tests {
         );
     }
 
+    /// A CA can use one key for its root and its ICAC: that ICAC has the key ID of its
+    /// issuer, but it is not self-signed.
+    #[test]
+    fn add_noc_with_an_icac_with_the_key_of_the_root() {
+        let crypto = test_only_crypto();
+        let mut fs = armed(&pase(0));
+
+        let rcac = mint_rcac(&crypto, 0xfab, 0x77);
+        let icac = mint_icac_for_key(&crypto, &rcac, rcac.key.reference());
+        let key = stage_root_and_csr(&crypto, &mut fs, &pase(0), &rcac);
+        let noc = mint_noc_for_pubkey(
+            &crypto,
+            &icac,
+            false,
+            pubkey_of(&crypto, key.reference()).reference(),
+            0x1234,
+        );
+
+        let mut fabrics = Fabrics::new();
+        let fabric = fs
+            .add_noc(
+                &crypto,
+                now(),
+                &mut fabrics,
+                &pase(0),
+                0xfff1,
+                Some(&icac.cert),
+                &noc,
+                &TEST_IPK,
+                0x1a,
+                &mut [0; 1024],
+                || {},
+            )
+            .unwrap();
+
+        assert_eq!(fabric.icac(), icac.cert.as_slice());
+    }
+
     #[test]
     fn add_noc_rejects_bad_admin_subject_key_mismatch_and_foreign_chains() {
         let crypto = test_only_crypto();
@@ -2378,6 +2445,54 @@ mod tests {
         assert!(fs.pending_add_noc().is_none());
         assert_eq!(mdns, 1);
         assert_eq!(changes, expected_expiry_changes());
+    }
+
+    /// The validity period counts in CASE, not here.
+    #[test]
+    fn update_noc_with_a_noc_that_is_not_valid_yet() {
+        let crypto = test_only_crypto();
+        let mut fabrics = Fabrics::new();
+
+        let rcac = mint_rcac(&crypto, 0xfab, 0x77);
+        let original = mint_noc(&crypto, &rcac, true, 0x1111);
+        fabrics
+            .add(
+                &crypto,
+                original.key.reference(),
+                &rcac.cert,
+                &original.cert,
+                &[],
+                Some(crate::crypto::CanonAeadKeyRef::new(&TEST_IPK)),
+                0xfff1,
+                0x1111,
+            )
+            .unwrap();
+
+        let mut fs = armed(&case(1));
+        let key = CanonPkcSecretKey::new_from_ref(fs.update_csr_req(&crypto, &case(1)).unwrap());
+        let noc = mint_noc_for_pubkey(
+            &crypto,
+            &rcac,
+            true,
+            pubkey_of(&crypto, key.reference()).reference(),
+            0x2222,
+        );
+
+        assert!(VALID_FOREVER.not_before > 0);
+        let fabric = fs
+            .update_noc(
+                &crypto,
+                UtcTime::Reliable(0),
+                &mut fabrics,
+                &case(1),
+                None,
+                &noc,
+                &mut [0; 1024],
+                || {},
+            )
+            .unwrap();
+
+        assert_eq!(fabric.node_id(), 0x2222);
     }
 
     #[test]

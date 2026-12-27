@@ -33,7 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * Fix: `CSRRequest`, `AddTrustedRootCertificate`, `AddNOC`, `UpdateNOC` and the commands of Network Commissioning answer `FAILSAFE_REQUIRED` while the fail-safe is armed for another fabric, rather than `INVALID_FABRIC_INDEX` or `FAILURE`
   * Fix: `ArmFailSafe` with 0 seconds answers `BusyWithOtherAdmin` when the fail-safe is armed for another fabric, rather than ending it
 * Fix: the domain component of a certificate's subject or issuer is an `IA5String` in the ASN.1 form of the certificate, as in X.509. It was a `UTF8String`, so the signature of such a certificate did not verify
-* Fix: `AddTrustedRootCertificate` accepts a root certificate whose validity period does not include the node's time. The period is checked where the certificate is used, by `AddNOC`, `UpdateNOC` and CASE
+* Fix: `AddNOC` and `UpdateNOC` accept certificates whose validity period does not include the node's time, as CHIP does. CASE checks the period
+  * New: a refused chain is logged at `info` with the certificate and the check it does not pass, and so is an accepted certificate outside its validity period, with the seconds it is off
+  * New: `CertRef::verify_new_chain` checks the chain of a new NOC without its validity periods and says what it refuses; `CertRef::outside_validity` compares the validity period with a time
+  * Fix: an ICAC with the same key as its root is not taken for a self-signed certificate, so `AddNOC` and `UpdateNOC` accept it. `CertRef::is_self_signed` compares the names too
+* Fix: `AddTrustedRootCertificate` accepts a root certificate whose validity period does not include the node's time. The period is checked where the certificate is used, by CASE
   * Breaking: `FailSafe::add_trusted_root_cert` takes no time
   * New: `CertRef::verify_new_root` checks a root certificate without its validity period
 * Fix: the `AccessControlEntryChanged` event for the ACL entry which `AddNOC` creates names the administrator that sent the command over CASE. It always named the passcode, as over PASE

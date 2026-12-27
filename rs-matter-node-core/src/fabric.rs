@@ -1816,8 +1816,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// Mint an ICAC signed by `rcac`.
+    /// Mint an ICAC with a fresh keypair, signed by `rcac`.
     pub(crate) fn mint_icac<C: Crypto>(crypto: &C, rcac: &TestRcac) -> TestRcac {
+        let mut key = CanonPkcSecretKey::new();
+        crypto
+            .generate_secret_key()
+            .unwrap()
+            .write_canon(&mut key)
+            .unwrap();
+
+        mint_icac_for_key(crypto, rcac, key.reference())
+    }
+
+    /// Mint an ICAC with the given key, signed by `rcac`.
+    pub(crate) fn mint_icac_for_key<C: Crypto>(
+        crypto: &C,
+        rcac: &TestRcac,
+        icac_key: CanonPkcSecretKeyRef<'_>,
+    ) -> TestRcac {
         let rcac_cert = CertRef::new(TLVElement::new(&rcac.cert));
         let rcac_pubkey = rcac_cert.pubkey().unwrap().try_into().unwrap();
         let rcac_id = rcac_cert.get_ca_id().unwrap();
@@ -1827,13 +1843,7 @@ pub(crate) mod tests {
         let mut icac_id = [0u8; 8];
         crypto.rand().unwrap().fill_bytes(&mut icac_id);
 
-        let icac_secret_key = crypto.generate_secret_key().unwrap();
-        let mut icac_pubkey = CanonPkcPublicKey::new();
-        icac_secret_key
-            .pub_key()
-            .unwrap()
-            .write_canon(&mut icac_pubkey)
-            .unwrap();
+        let icac_pubkey = pubkey_of(crypto, icac_key);
 
         let rcac_secret_key = crypto.secret_key(rcac.key.reference()).unwrap();
 
@@ -1861,11 +1871,8 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-        let mut key = CanonPkcSecretKey::new();
-        icac_secret_key.write_canon(&mut key).unwrap();
-
         TestRcac {
-            key,
+            key: CanonPkcSecretKey::new_from_ref(icac_key),
             cert: buf[..len].to_vec(),
         }
     }
