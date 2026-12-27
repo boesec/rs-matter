@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Security: zbus 6.9, which goes on reading after a message with an unknown header field. With zbus 5, any local peer that may send to the program could cut its D-Bus connection off that way ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724))
   * Breaking: `utils::zbus` and the proxies in `utils::zbus_proxies` are those of zbus 6: `Value` and `OwnedValue` are `Variant` and `OwnedVariant`, the types of `zvariant` are at the root of `zbus`, and the setters of the proxy builders no longer return a `Result`. See [Upgrading to zbus 6.0](https://z-galaxy.github.io/zbus/upgrading-to-6.html)
   * Breaking: `Error` no longer converts from `zvariant::Error`, which is now `zbus::Error`
+* Fix: `PaseInitiator` reports a device that is busy with another commissioner as `ErrorCode::Busy`, and one with another passcode as the new `ErrorCode::PasscodeMismatch`, rather than both as `Invalid`. It no longer answers a status report with another one
+  * Breaking: `Spake2P::complete_prover` returns `Error` rather than `SCStatusCodes`
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

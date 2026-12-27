@@ -483,7 +483,9 @@ impl Spake2P {
     ///
     /// # Returns
     /// - `Ok(())` if cB verification succeeded
-    /// - `Err(SCStatusCodes::InvalidParameter)` if cB verification failed
+    /// - `Err(ErrorCode::PasscodeMismatch)` if cB verification failed, i.e. the verifier has
+    ///   another passcode
+    /// - `Err(Error)` with another code if the computation failed or pB is not valid
     pub fn complete_prover<C: Crypto>(
         &mut self,
         crypto: C,
@@ -492,20 +494,12 @@ impl Spake2P {
         b_pt: CanonEcPointRef<'_>,
         cb: HmacHashRef<'_>,
         ca_out: &mut HmacHash,
-    ) -> Result<(), SCStatusCodes> {
-        let w0 = crypto
-            .ec_scalar(ctx.w0.reference())
-            .map_err(|_| SCStatusCodes::InvalidParameter)?;
-        let w1 = crypto
-            .ec_scalar(ctx.w1.reference())
-            .map_err(|_| SCStatusCodes::InvalidParameter)?;
-        let xy = crypto
-            .ec_scalar(ctx.xy.reference())
-            .map_err(|_| SCStatusCodes::InvalidParameter)?;
+    ) -> Result<(), Error> {
+        let w0 = crypto.ec_scalar(ctx.w0.reference())?;
+        let w1 = crypto.ec_scalar(ctx.w1.reference())?;
+        let xy = crypto.ec_scalar(ctx.xy.reference())?;
 
-        let n_pt = crypto
-            .ec_point(Self::MATTER_N_BIN)
-            .map_err(|_| SCStatusCodes::InvalidParameter)?;
+        let n_pt = crypto.ec_point(Self::MATTER_N_BIN)?;
 
         // Compute transcript hash
         let mut tt_hash = HASH_ZEROED;
@@ -519,23 +513,17 @@ impl Spake2P {
             b_pt,
             &xy,
             &mut tt_hash,
-        )
-        .map_err(|_| SCStatusCodes::InvalidParameter)?;
+        )?;
 
         // Compute Ke, cA, cB
-        let b_pt_ec = crypto
-            .ec_point(b_pt)
-            .map_err(|_| SCStatusCodes::InvalidParameter)?;
+        let b_pt_ec = crypto.ec_point(b_pt)?;
 
         // RFC 9383 §4: validate the verifier's public share `Y` before using it.
         // Reject off-curve or identity points (for cofactor-1 curves like P-256,
         // `h*Y == I` iff `Y == I`).
-        if !b_pt_ec
-            .is_valid_pubkey()
-            .map_err(|_| SCStatusCodes::InvalidParameter)?
-        {
+        if !b_pt_ec.is_valid_pubkey()? {
             debug!("SPAKE2+: invalid verifier public share (pB)");
-            return Err(SCStatusCodes::InvalidParameter);
+            return Err(ErrorCode::Invalid.into());
         }
 
         Self::compute_ke_ca_cb(
@@ -546,12 +534,11 @@ impl Spake2P {
             &mut self.ke,
             &mut self.ca,
             &mut self.cb,
-        )
-        .map_err(|_| SCStatusCodes::InvalidParameter)?;
+        )?;
 
         // Verify cB matches what we computed
         if cb.access().ct_eq(self.cb.access()).unwrap_u8() != 1 {
-            return Err(SCStatusCodes::InvalidParameter);
+            return Err(ErrorCode::PasscodeMismatch.into());
         }
 
         // Copy cA to output
@@ -1345,7 +1332,7 @@ mod tests {
             result.is_err(),
             "complete_prover should fail with mismatched password"
         );
-        assert_eq!(result.unwrap_err(), SCStatusCodes::InvalidParameter);
+        assert_eq!(result.unwrap_err().code(), ErrorCode::PasscodeMismatch);
     }
 
     // Based on vectors used in the RFC

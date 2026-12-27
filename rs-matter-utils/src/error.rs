@@ -705,6 +705,8 @@ pub enum ErrorCode {
     /// The CASE responder has no fabric and node ID matching our Sigma1, e.g. because it is
     /// no longer on our fabric, or because it is not the node we asked for.
     NoSharedTrustRoots,
+    /// The PASE responder has another passcode than the one we were given.
+    PasscodeMismatch,
     NoSpaceExchanges,
     NoSpaceSessions,
     TxTimeout,

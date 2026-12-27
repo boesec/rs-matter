@@ -39,6 +39,7 @@ use crate::utils::storage::ReadBuf;
 use crate::ScHost;
 use crate::{
     acknowledge_and_flush, complete_with_status, GeneralCode, OpCode, SCStatusCodes, StatusReport,
+    PROTO_ID_SECURE_CHANNEL,
 };
 
 use super::{PBKDFParamReq, PBKDFParamResp, Pake1, Pake2, Pake3, SPAKE2_SESSION_KEYS_INFO};
@@ -101,7 +102,12 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
     /// # Returns
     /// - `Ok(session_id)` with the ID of the new PASE session, for opening
     ///   exchanges on it with [`Exchange::initiate_for_session`]
-    /// - `Err(Error)` on failure
+    /// - `Err(Error)` on failure, in particular:
+    ///   - [`ErrorCode::Busy`] if the device is busy, e.g. with the handshake of another
+    ///     commissioner. This does not count as a failed attempt of the commissioning window,
+    ///     so it is safe to try again later
+    ///   - [`ErrorCode::PasscodeMismatch`] if the device has another passcode. This does count,
+    ///     and the device closes its window after 20 of them
     pub async fn perform(
         matter: &'a M,
         mut exchange: Exchange<'_>,
@@ -123,9 +129,7 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
         {
             Ok(result) => result,
             Err(e) => {
-                // Send status report to notify responder of failure
-                let _ =
-                    complete_with_status(&mut exchange, SCStatusCodes::InvalidParameter, &[]).await;
+                Self::report_failure(&mut exchange).await;
                 return Err(e);
             }
         };
@@ -135,8 +139,8 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
             .exchange_pake1_pake2(&mut exchange, password, &salt[..salt_len], iterations)
             .await
         {
-            // Send status report to notify responder of failure (e.g., wrong password)
-            let _ = complete_with_status(&mut exchange, SCStatusCodes::InvalidParameter, &[]).await;
+            // E.g. a wrong password
+            Self::report_failure(&mut exchange).await;
             return Err(e);
         }
 
@@ -146,6 +150,19 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
 
         // Step 4: Complete session establishment
         initiator.complete_session(&mut exchange, session).await
+    }
+
+    /// Tell the responder that the handshake has failed, unless it is the responder that
+    /// ended it with a status report: that is only acknowledged.
+    async fn report_failure(exchange: &mut Exchange<'_>) {
+        let ended_by_peer = exchange.rx().is_ok_and(|rx| rx.meta().is_sc_status());
+
+        // Best-effort: the handshake has failed in any case
+        let _ = if ended_by_peer {
+            exchange.acknowledge().await
+        } else {
+            complete_with_status(exchange, SCStatusCodes::InvalidParameter, &[]).await
+        };
     }
 
     /// Exchange PBKDFParamRequest/Response
@@ -206,7 +223,7 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
                 "PASE failed: general={:?}, proto_code={}",
                 status.general_code, status.proto_code
             );
-            return Err(ErrorCode::Invalid.into());
+            return Err(status_error(&status, false));
         }
 
         // Verify opcode
@@ -304,7 +321,7 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
                 "PASE Pake1 failed: general={:?}, proto_code={}",
                 status.general_code, status.proto_code
             );
-            return Err(ErrorCode::Invalid.into());
+            return Err(status_error(&status, false));
         }
 
         // Verify opcode
@@ -330,10 +347,7 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
         let mut ca = HMAC_HASH_ZEROED;
         self.spake2p
             .complete_prover(self.crypto, &prover_ctx, pa.reference(), pb, cb, &mut ca)
-            .map_err(|_| {
-                debug!("PASE: cB verification failed (wrong password?)");
-                ErrorCode::Invalid
-            })?;
+            .inspect_err(|e| debug!("PASE: Pake2 not accepted: {:?}", e.code()))?;
 
         // Store cA for Pake3
         self.ca = ca;
@@ -383,7 +397,7 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
                 "PASE failed: general={:?}, proto_code={}",
                 status.general_code, status.proto_code
             );
-            return Err(ErrorCode::Invalid.into());
+            return Err(status_error(&status, true));
         }
 
         Ok(())
@@ -448,10 +462,56 @@ impl<'a, M: ScHost, C: Crypto> PaseInitiator<'a, M, C> {
     }
 }
 
+/// The error for a failure `StatusReport` received from the PASE responder.
+///
+/// `verifying` is whether the report answers Pake3, whose cA is all there is to refuse in it.
+fn status_error(status: &StatusReport<'_>, verifying: bool) -> Error {
+    if status.proto_id != PROTO_ID_SECURE_CHANNEL as u32 {
+        ErrorCode::Invalid
+    } else if status.proto_code == SCStatusCodes::Busy as u16 {
+        ErrorCode::Busy
+    } else if verifying && status.proto_code == SCStatusCodes::InvalidParameter as u16 {
+        ErrorCode::PasscodeMismatch
+    } else {
+        ErrorCode::Invalid
+    }
+    .into()
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_status_error() {
+        let code = |status: SCStatusCodes, verifying| {
+            status_error(&status.as_report(&[]), verifying).code()
+        };
+
+        // Busy is busy at any stage
+        assert_eq!(code(SCStatusCodes::Busy, false), ErrorCode::Busy);
+        assert_eq!(code(SCStatusCodes::Busy, true), ErrorCode::Busy);
+
+        // Only the answer to Pake3 is about the passcode
+        assert_eq!(
+            code(SCStatusCodes::InvalidParameter, false),
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            code(SCStatusCodes::InvalidParameter, true),
+            ErrorCode::PasscodeMismatch
+        );
+        assert_eq!(
+            code(SCStatusCodes::NoSharedTrustRoots, true),
+            ErrorCode::Invalid
+        );
+
+        // The codes of another protocol mean something else
+        let mut other = SCStatusCodes::Busy.as_report(&[]);
+        other.proto_id = 1;
+        assert_eq!(status_error(&other, false).code(), ErrorCode::Invalid);
+    }
 
     #[test]
     fn test_pbkdf_param_req_encoding() {
