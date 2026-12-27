@@ -3178,7 +3178,7 @@ mod tests {
     /// key, the Group Session ID and the privacy key.
     #[test]
     fn group_key_set_derivation_matches_the_sdk_vectors() {
-        use crate::group_keys::KeySet;
+        use crate::crypto::group_keys::KeySet;
 
         // The example of the Matter Core spec, "Compressed Fabric Identifier"
         const COMPRESSED_FABRIC_ID: u64 = 0x87e1_b004_e235_a130;
