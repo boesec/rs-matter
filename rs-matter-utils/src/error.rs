@@ -947,25 +947,6 @@ impl From<zbus::Error> for Error {
 }
 
 #[cfg(all(feature = "zbus", not(feature = "backtrace")))]
-impl From<zbus::zvariant::Error> for Error {
-    #[cfg_attr(feature = "error-location", track_caller)]
-    fn from(e: zbus::zvariant::Error) -> Self {
-        // Log the error given that we lose all context from the
-        // original error here
-        error!("Error in D-Bus: {}", display2format!(e));
-        Self::new(ErrorCode::DBusError)
-    }
-}
-
-#[cfg(all(feature = "zbus", feature = "backtrace"))]
-impl From<zbus::zvariant::Error> for Error {
-    #[cfg_attr(feature = "error-location", track_caller)]
-    fn from(e: zbus::zvariant::Error) -> Self {
-        Self::new_with_details(ErrorCode::DBusError, Box::new(e))
-    }
-}
-
-#[cfg(all(feature = "zbus", not(feature = "backtrace")))]
 impl From<zbus::fdo::Error> for Error {
     #[cfg_attr(feature = "error-location", track_caller)]
     fn from(e: zbus::fdo::Error) -> Self {

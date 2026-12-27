@@ -19,8 +19,7 @@
 
 use std::collections::HashMap;
 
-use zbus::proxy;
-use zbus::zvariant::OwnedValue;
+use zbus::{proxy, OwnedVariant};
 
 #[proxy(
     interface = "org.freedesktop.NetworkManager.DHCP6Config",
@@ -29,5 +28,5 @@ use zbus::zvariant::OwnedValue;
 pub trait DHCP6Config {
     /// Options property
     #[zbus(property)]
-    fn options(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn options(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 }

@@ -17,8 +17,7 @@
 
 //! # D-Bus interface proxy for: `org.freedesktop.NetworkManager.Device.IPTunnel`
 
-use zbus::proxy;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::{proxy, OwnedObjectPath};
 
 #[proxy(
     interface = "org.freedesktop.NetworkManager.Device.IPTunnel",

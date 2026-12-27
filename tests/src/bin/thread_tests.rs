@@ -130,8 +130,8 @@ fn run() -> Result<(), Error> {
     let connection = futures_lite::future::block_on(async {
         match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
             Ok(addr) => {
-                rs_matter::utils::zbus::connection::Builder::address(addr.as_str())?
-                    .auth_mechanism(rs_matter::utils::zbus::AuthMechanism::Anonymous)
+                rs_matter::utils::zbus::connection::Builder::address(addr.as_str())
+                    .auth_mechanism(rs_matter::utils::zbus::connection::AuthMechanism::Anonymous)
                     .build()
                     .await
             }

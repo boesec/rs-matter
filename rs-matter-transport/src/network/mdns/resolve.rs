@@ -25,8 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use domain::base::Name;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath};
-use zbus::Connection;
+use zbus::{Connection, ObjectPath, OwnedObjectPath};
 
 use crate::error::Error;
 use crate::network::mdns::{DottedName, MdnsRemoteService, MAX_MDNS_RESOLVES};
