@@ -266,10 +266,12 @@ async fn run_mcsp_peer<C: Crypto>(
         crypto,
         op_key,
         &mut tx_buf,
-        group_sess_id,
+        GroupSession {
+            id: group_sess_id,
+            privacy,
+        },
         req_ctr,
         req_exch_id,
-        privacy,
         McspFrame::Req { challenge },
     )?;
 
@@ -320,10 +322,12 @@ async fn run_mcsp_peer<C: Crypto>(
         crypto,
         op_key,
         &mut ack_buf,
-        group_sess_id,
+        GroupSession {
+            id: group_sess_id,
+            privacy,
+        },
         ack_ctr,
         rsp_exch_id,
-        privacy,
         McspFrame::Ack { ack_ctr: rsp_ctr },
     )?;
     socket
@@ -336,6 +340,13 @@ async fn run_mcsp_peer<C: Crypto>(
     Timer::after(Duration::from_millis(100)).await;
 
     Ok(())
+}
+
+/// The group session the MCSP peer sends in, and whether it sends with
+/// header privacy.
+struct GroupSession {
+    id: u16,
+    privacy: bool,
 }
 
 /// A generic outgoing frame the MCSP peer emits.
@@ -351,20 +362,19 @@ fn encode_mcsp_frame<'a, C: Crypto>(
     crypto: &C,
     op_key: &CanonAeadKey,
     buf: &'a mut [u8],
-    group_sess_id: u16,
+    session: GroupSession,
     ctr: u32,
     exch_id: u16,
-    privacy: bool,
     frame: McspFrame,
 ) -> Result<&'a [u8], Error> {
     let mut wb = WriteBuf::new_with(buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
 
     let mut hdr = PacketHdr::new();
-    hdr.plain.sess_id = group_sess_id;
+    hdr.plain.sess_id = session.id;
     hdr.plain.ctr = ctr;
     hdr.plain.set_group_session(true);
     hdr.plain.set_control_msg(true);
-    hdr.plain.set_privacy(privacy);
+    hdr.plain.set_privacy(session.privacy);
     hdr.plain.set_src_nodeid(Some(CONTROLLER_NODE_ID));
     hdr.plain.set_dst_unicast_nodeid(Some(DEVICE_NODE_ID));
 
