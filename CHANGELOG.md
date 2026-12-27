@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* Fix: a request which finds all exchanges of its session in use no longer closes the session, which cut off the exchanges under way. A reliable message over UDP is dropped without an ACK, and served when the peer retransmits it once an exchange is free. Any other message is lost
+* Fix: the retransmission of a message dropped because nobody took it in time, or because no exchange was free, is served even if the peer sent more than 32 other messages in the meantime. It was taken for a duplicate, and acknowledged without being handled
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

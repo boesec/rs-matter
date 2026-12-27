@@ -1011,7 +1011,14 @@ impl Transport {
 
         let exch_index = session
             .add_exch(exch_id, Role::Initiator(Default::default()))
-            .ok_or(ErrorCode::NoSpaceExchanges)?;
+            .ok_or_else(|| {
+                error!(
+                    "Too many exchanges for session {}; exchange creation failed",
+                    session_id
+                );
+
+                ErrorCode::NoSpaceExchanges
+            })?;
 
         let id = ExchangeId::new(session.id, exch_index);
 
@@ -2086,50 +2093,19 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
                     }
                 }
                 Err(e) if matches!(e.code(), ErrorCode::NoSpaceExchanges) => {
-                    // TODO: Before closing the session, try to take other measures:
-                    // - For CASESigma1 & PBKDFParamRequest - send Busy instead
-                    // - For Interaction Model interactions that do need an ACK - send IM Busy,
-                    //   wait for ACK and retransmit without releasing the RX buffer, potentially
-                    //   blocking all other interactions
-
-                    error!(
-                        "\n>>RCV {}\n      => No space for a new exchange, closing session",
+                    // Neither acknowledged nor answered: over UDP the peer retransmits a
+                    // reliable message, which is then received as a new one, and finds an
+                    // exchange if one ended meanwhile. The exchanges under way go on.
+                    // Any other message is lost, and its sender finds out by its own timeout.
+                    //
+                    // `Busy` would need an exchange too, to be retransmitted until the peer
+                    // acknowledges it, and the peer would have to repeat the request itself.
+                    //
+                    // The session warns about it (see `Session::post_recv_undoable`)
+                    mrp_log!(
+                        "\n>>RCV {}\n      => No space for a new exchange, dropping",
                         packet
                     );
-
-                    self.transport.with_sessions(|sessions| {
-                        // `unwrap` is safe because we know we have a session.
-                        // If we didn't have a session, the error code would've been `NoSession`
-                        //
-                        // Also, since the transport code is single threaded, and since we don't `await`
-                        // after decoding the packet, no code can the session
-                        let session_id =
-                            unwrap!(sessions.get_for_rx(&packet.peer, &packet.header.plain)).id;
-
-                        packet.header.proto.exch_id = sessions.get_next_exch_id(&self.crypto)?;
-                        packet.header.proto.set_initiator();
-
-                        // See above why `unwrap` is safe
-                        let mut session = unwrap!(sessions.remove(session_id));
-                        self.transport().notify_session_removed();
-
-                        self.transport.write_packet(
-                            &self.crypto,
-                            packet,
-                            Some(&mut session),
-                            None,
-                            true,
-                            |wb| sc_write(wb, SCStatusCodes::CloseSession, &[]),
-                        )
-                    })?;
-
-                    Self::netw_send(
-                        &mut *send.lock().await,
-                        packet.peer,
-                        &packet.buf[packet.payload_start..],
-                        true,
-                    )
-                    .await?;
                 }
                 Err(e) if matches!(e.code(), ErrorCode::NoExchange) => {
                     mrp_log!(

@@ -174,6 +174,10 @@ pub struct Session {
     rx_ctr_state: RxCtrState,
     mode: SessionMode,
     pub(crate) exchanges: Vec<Option<ExchangeState>, MAX_EXCHANGES>,
+    /// Whether a message of the peer found no free exchange since the session last had no
+    /// exchange at all. The peer sends such a message several times, and a warning about
+    /// the first one is enough.
+    exchanges_exhausted: bool,
     last_use: Instant,
     /// Peer's effective `MRP_SESSION_ACTIVE_INTERVAL` (ms) — drives our
     /// MRP retransmission base interval while the peer is active.
@@ -231,6 +235,7 @@ impl Session {
             rx_ctr_state: RxCtrState::new_unsynced(),
             mode: SessionMode::PlainText,
             exchanges: Vec::new(),
+            exchanges_exhausted: false,
             last_use: Instant::now(),
             peer_active_interval_ms,
             peer_idle_interval_ms,
@@ -267,6 +272,7 @@ impl Session {
             rx_ctr_state: RxCtrState::new_unsynced(),
             mode: SessionMode::PlainText,
             exchanges <- Vec::init(),
+            exchanges_exhausted: false,
             last_use: Instant::now(),
             peer_active_interval_ms,
             peer_idle_interval_ms,
@@ -706,6 +712,8 @@ impl Session {
     ///
     /// Only for a reliable message, as its sender retransmits it if it is dropped.
     /// Over TCP and BTP no message is reliable in this sense.
+    ///
+    /// A message which finds no free exchange (`NoSpaceExchanges`) is given back already.
     pub(crate) fn post_recv_undoable(
         &mut self,
         rx_peer: &Address,
@@ -785,6 +793,24 @@ impl Session {
 
                 Ok(true)
             } else {
+                // The message is dropped, so its retransmission, which may find a free
+                // exchange, must not be taken for a duplicate
+                if let Some(before) = undo.take() {
+                    self.rx_ctr_state.unreceive(&before, rx_header.plain.ctr);
+                }
+
+                if !self.exchanges_exhausted {
+                    self.exchanges_exhausted = true;
+
+                    warn!(
+                        "Session {} [SID:{:x},RSID:{:x}]: all {} exchanges are in use; dropping new requests of the peer until one is free",
+                        self.id,
+                        self.get_local_sess_id(),
+                        self.get_peer_sess_id(),
+                        MAX_EXCHANGES
+                    );
+                }
+
                 Err(ErrorCode::NoSpaceExchanges)?
             }
         }
@@ -831,7 +857,7 @@ impl Session {
             exch.mrp.ack = None;
         }
 
-        self.rx_ctr_state = rx_ctr_state.clone();
+        self.rx_ctr_state.unreceive(rx_ctr_state, rx_ctr);
 
         true
     }
@@ -1113,7 +1139,12 @@ impl Session {
             .next()
     }
 
+    /// Open an exchange. Return `None` if all `MAX_EXCHANGES` are in use.
     pub(crate) fn add_exch(&mut self, exch_id: u16, role: Role) -> Option<usize> {
+        if self.exchanges.iter().all(Option::is_none) {
+            self.exchanges_exhausted = false;
+        }
+
         let exch_state = Some(ExchangeState {
             exch_id,
             role,
@@ -1127,22 +1158,10 @@ impl Session {
 
             self.exchanges.len() - 1
         } else {
-            let index = self.exchanges.iter().position(Option::is_none);
+            let index = self.exchanges.iter().position(Option::is_none)?;
+            self.exchanges[index] = exch_state;
 
-            if let Some(index) = index {
-                self.exchanges[index] = exch_state;
-
-                index
-            } else {
-                error!(
-                    "Too many exchanges for session {} [SID:{:x},RSID:{:x}]; exchange creation failed",
-                    self.id,
-                    self.get_local_sess_id(),
-                    self.get_peer_sess_id()
-                );
-
-                return None;
-            }
+            index
         };
 
         let exch_id = ExchangeId::new(self.id, exch_index);
@@ -3698,6 +3717,97 @@ mod tests {
             assert!(sessions.get(abandoned_id).is_none());
             assert!(sessions.get(id).is_some());
         });
+    }
+
+    /// A request which finds no free exchange leaves the session and its exchanges alone,
+    /// and is received as a new message once an exchange is free: however often it is
+    /// retransmitted before, and however many messages arrive on the other exchanges
+    /// meanwhile.
+    #[test]
+    fn post_recv_without_free_exchange_can_be_repeated() {
+        use crate::im::{OpCode, PROTO_ID_INTERACTION_MODEL};
+
+        let addr = Address::Udp(core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
+            core::net::Ipv4Addr::LOCALHOST,
+            5540,
+        )));
+
+        let rx = |ctr, exch_id, reliable| {
+            let mut rx = PacketHdr::new();
+            rx.plain.ctr = ctr;
+            rx.proto.exch_id = exch_id;
+            rx.proto.proto_id = PROTO_ID_INTERACTION_MODEL;
+            rx.proto.proto_opcode = OpCode::ReadRequest as u8;
+            rx.proto.set_initiator();
+            if reliable {
+                rx.proto.set_reliable();
+            }
+            rx
+        };
+        let code = |result: Result<bool, Error>| result.map_err(|e| e.code());
+
+        let mut sess = Session::new(1, 0, false, addr, None, 300, 5000, 4000);
+        sess.mode = SessionMode::Case {
+            fab_idx: fab(1),
+            cat_ids: NocCatIds::default(),
+        };
+
+        for exch_id in 0..MAX_EXCHANGES as u16 {
+            assert_eq!(
+                code(sess.post_recv(&addr, &rx(100 + exch_id as u32, exch_id, true))),
+                Ok(true)
+            );
+        }
+        assert!(!sess.exchanges_exhausted);
+
+        let request = rx(200, 100, true);
+        let unreliable = rx(201, 101, false);
+
+        for _ in 0..3 {
+            assert_eq!(
+                code(sess.post_recv(&addr, &request)),
+                Err(ErrorCode::NoSpaceExchanges)
+            );
+            assert!(sess.exchanges_exhausted);
+        }
+
+        assert_eq!(
+            code(sess.post_recv(&addr, &unreliable)),
+            Err(ErrorCode::NoSpaceExchanges)
+        );
+
+        assert_eq!(sess.state, SessionState::Active);
+        assert!(sess.exchanges.iter().all(Option::is_some));
+
+        // The exchanges under way go on, for longer than the window reaches back
+        for ctr in 202..300 {
+            assert_eq!(code(sess.post_recv(&addr, &rx(ctr, 0, false))), Ok(false));
+        }
+        assert_eq!(
+            code(sess.post_recv(&addr, &request)),
+            Err(ErrorCode::NoSpaceExchanges)
+        );
+
+        // One ends, and the request gets its exchange - once
+        sess.exchanges[1] = None;
+        assert_eq!(code(sess.post_recv(&addr, &request)), Ok(true));
+        assert_eq!(unwrap!(sess.exchanges[1].as_ref()).exch_id, 100);
+        assert_eq!(
+            code(sess.post_recv(&addr, &request)),
+            Err(ErrorCode::Duplicate)
+        );
+
+        // Nobody retransmits an unreliable message, so its counter stays seen
+        assert_eq!(
+            code(sess.post_recv(&addr, &unreliable)),
+            Err(ErrorCode::Duplicate)
+        );
+
+        // The next shortage after a quiet moment is worth a warning again
+        assert!(sess.exchanges_exhausted);
+        sess.exchanges.iter_mut().for_each(|exch| *exch = None);
+        assert_eq!(code(sess.post_recv(&addr, &rx(400, 400, true))), Ok(true));
+        assert!(!sess.exchanges_exhausted);
     }
 
     /// Exchange slots: up to `MAX_EXCHANGES`, freed slots are reused, and a
