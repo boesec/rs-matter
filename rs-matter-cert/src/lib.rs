@@ -913,13 +913,13 @@ impl<'a> CertRef<'a> {
     ///
     /// For the installation of a root. By definition it is valid at that time, so its
     /// validity period would only tell that the clock of its issuer differs from ours.
-    /// The period counts once a chain that ends in the root is verified, with
+    /// The period counts where a chain that ends in the root is verified with
     /// [`Self::verify_chain_start`].
     pub fn verify_new_root<C: Crypto>(&self, crypto: C, buf: &mut [u8]) -> Result<(), CertError> {
         // The time is not looked at
-        let verifier = CertVerifier::new(self, crypto, UtcTime::LastKnown(0));
-
-        verifier.verify_link(self, false, buf)?;
+        CertVerifier::new(self, crypto, UtcTime::LastKnown(0))
+            .ignore_validity_period()
+            .verify_link(self, buf)?;
 
         Ok(())
     }
@@ -930,9 +930,8 @@ impl<'a> CertRef<'a> {
     /// X.509 form of one certificate at a time.
     ///
     /// By definition the certificates are valid at that time, so their validity periods
-    /// would only tell that the clock of their issuer differs from ours. They count once
-    /// the NOC is used, i.e. in CASE. [`Self::outside_validity`] says how far off a
-    /// certificate is.
+    /// would only tell that the clock of their issuer differs from ours.
+    /// [`Self::outside_validity`] says how far off a certificate is.
     pub fn verify_new_chain<C: Crypto>(
         &self,
         crypto: &C,
@@ -946,9 +945,10 @@ impl<'a> CertRef<'a> {
                 crypto,
                 // The time is not looked at
                 utc_time: UtcTime::LastKnown(0),
+                validity_period: false,
                 depth,
             }
-            .verify_link(issuer, false, buf)
+            .verify_link(issuer, buf)
             .map_err(|failure| failure.of(cert))
         };
 
@@ -1299,6 +1299,8 @@ pub struct CertVerifier<'a, C> {
     cert: &'a CertRef<'a>,
     crypto: C,
     utc_time: UtcTime,
+    /// Whether a certificate outside its validity period is refused
+    validity_period: bool,
     /// Position of `cert` in the chain being verified. `0` for the leaf
     /// (NOC), incremented at each step toward the root.
     depth: u8,
@@ -1310,8 +1312,17 @@ impl<'a, C: Crypto> CertVerifier<'a, C> {
             cert,
             crypto,
             utc_time,
+            validity_period: true,
             depth: 0,
         }
+    }
+
+    /// Do not check the validity periods of this certificate and of those that follow.
+    /// All other checks stay. [`CertRef::outside_validity`] says how far off a
+    /// certificate is.
+    pub fn ignore_validity_period(mut self) -> Self {
+        self.validity_period = false;
+        self
     }
 
     /// Validate the Matter-mandated usage policy on `self.cert` for its
@@ -1470,16 +1481,10 @@ impl<'a, C: Crypto> CertVerifier<'a, C> {
         Ok(())
     }
 
-    /// All checks of `self.cert`, issued by `parent`; that of the validity period only
-    /// with `validity_period`
-    fn verify_link(
-        &self,
-        parent: &CertRef<'_>,
-        validity_period: bool,
-        buf: &mut [u8],
-    ) -> Result<(), CheckFailure> {
+    /// All checks of `self.cert`, issued by `parent`
+    fn verify_link(&self, parent: &CertRef<'_>, buf: &mut [u8]) -> Result<(), CheckFailure> {
         self.verify_issuer(parent, buf)?;
-        if validity_period {
+        if self.validity_period {
             self.verify_validity_period()?;
         }
 
@@ -1496,12 +1501,13 @@ impl<'a, C: Crypto> CertVerifier<'a, C> {
     where
         'a: 'p,
     {
-        self.verify_link(parent, true, buf)?;
+        self.verify_link(parent, buf)?;
 
         Ok(CertVerifier {
             cert: parent,
             crypto: self.crypto,
             utc_time: self.utc_time,
+            validity_period: self.validity_period,
             depth: self.depth.saturating_add(1),
         })
     }

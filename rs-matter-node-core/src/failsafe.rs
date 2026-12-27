@@ -616,7 +616,7 @@ impl FailSafe {
         // Its validity period is not looked at here, as in CHIP's
         // `ValidateChipRCAC`: it is valid at its installation by definition,
         // and the clock of the commissioner that has just made it can be ahead
-        // of ours. CASE checks it as part of the chain.
+        // of ours.
         {
             let root_ref = CertRef::new(TLVElement::new(root_ca));
             root_ref
@@ -984,8 +984,7 @@ impl FailSafe {
     /// The validity periods are not checked, as in CHIP's
     /// `FabricTable::ValidateIncomingNOCChain`: the certificates are valid at their
     /// installation by definition, and the clock of the commissioner that has just made
-    /// them can be ahead of ours. CASE checks them. If it refuses the commissioner for
-    /// that reason, the fail-safe expires; the log says so in advance.
+    /// them can be ahead of ours. The log says how far off they are.
     fn validate_certs<C: Crypto>(
         crypto: &C,
         time: UtcTime,
@@ -2447,7 +2446,7 @@ mod tests {
         assert_eq!(changes, expected_expiry_changes());
     }
 
-    /// The validity period counts in CASE, not here.
+    /// The validity period does not count.
     #[test]
     fn update_noc_with_a_noc_that_is_not_valid_yet() {
         let crypto = test_only_crypto();
