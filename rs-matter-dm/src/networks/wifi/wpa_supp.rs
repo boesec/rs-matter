@@ -23,8 +23,7 @@ use std::collections::HashMap;
 
 use futures_lite::StreamExt;
 
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::Connection;
+use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::dm::clusters::net_comm::{
     NetCtl, NetCtlError, NetworkScanInfo, NetworkType, WiFiBandEnum, WiFiSecurityBitmap,
@@ -95,7 +94,7 @@ where
         let interface_path = wpas.get_interface(self.ifname).await?;
 
         InterfaceProxy::builder(self.connection)
-            .path(interface_path.clone())?
+            .path(interface_path.clone())
             .build()
             .await
     }
@@ -171,10 +170,7 @@ where
     where
         F: FnOnce(Option<&NetworkScanInfo>) -> Result<R, Error>,
     {
-        let bss_info = BSSProxy::builder(self.connection)
-            .path(bss)?
-            .build()
-            .await?;
+        let bss_info = BSSProxy::builder(self.connection).path(bss).build().await?;
 
         if bss_info.mode().await? == "infrastructure" {
             let wpa = bss_info.wpa().await?;
@@ -183,7 +179,7 @@ where
             let security = if wpa.is_empty() && rsn.is_empty() {
                 WiFiSecurityBitmap::UNENCRYPTED
             } else {
-                let str_list_val = |key, map: &HashMap<String, OwnedValue>| {
+                let str_list_val = |key, map: &HashMap<String, OwnedVariant>| {
                     let str_list: Vec<String> = map
                         .get(key)
                         .cloned()
@@ -277,7 +273,7 @@ where
 
         let mut args = HashMap::new();
 
-        let active = Value::from("active");
+        let active = Variant::from("active");
         args.insert("Type", &active);
 
         let ssids = network.map(|network| vec![network.to_vec()].into());

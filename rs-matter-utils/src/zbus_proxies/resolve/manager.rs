@@ -21,10 +21,7 @@
 
 use std::collections::HashMap;
 
-use zbus::{
-    proxy,
-    zvariant::{ObjectPath, OwnedObjectPath},
-};
+use zbus::{proxy, ObjectPath, OwnedObjectPath};
 
 #[proxy(
     interface = "org.freedesktop.resolve1.Manager",
