@@ -18,7 +18,7 @@
 use core::fmt;
 
 use crate::crypto::{self, Crypto};
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use crate::fmt::Bytes;
 use crate::utils::storage::{ParseBuf, WriteBuf};
 
@@ -92,7 +92,7 @@ impl PacketHdr {
         let ctr = self.plain.ctr;
         if let Some(enc_key) = enc_key {
             proto_hdr::encrypt_in_place(
-                crypto,
+                &crypto,
                 enc_key,
                 self.plain.sec_flags.bits(),
                 ctr,
@@ -103,6 +103,28 @@ impl PacketHdr {
         }
 
         wb.prepend(plain_hdr_bytes)?;
+
+        if self.plain.is_privacy() {
+            // Privacy is defined for group keys only, and covers the header
+            // of the encrypted message: what is authenticated above is the
+            // header in the clear, what goes out has the Message Counter
+            // and the node ids obfuscated.
+            let enc_key = enc_key
+                .filter(|_| self.plain.is_group_session())
+                .ok_or(ErrorCode::InvalidState)?;
+            let hdr_len = plain_hdr_bytes.len();
+            let message = wb.as_mut_slice();
+            let mut mic = [0u8; crypto::AEAD_TAG_LEN];
+            mic.copy_from_slice(&message[message.len() - crypto::AEAD_TAG_LEN..]);
+            crate::session::privacy_crypt(
+                &crypto,
+                enc_key,
+                self.plain.sess_id,
+                &mic,
+                &mut message[PlainHdr::PRIVACY_OFFSET..hdr_len],
+            )?;
+        }
+
         trace!("Full encrypted packet: {}", Bytes(wb.as_slice()));
 
         Ok(())

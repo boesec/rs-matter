@@ -1823,34 +1823,50 @@ impl Sessions {
         fabrics: &Fabrics,
         packet: &mut Packet<N>,
     ) -> Result<(&mut Session, (usize, usize)), Error> {
-        let src_nodeid = packet
+        // With the `P` flag of the Security Flags the message counter and
+        // the node ids of the header are obfuscated with a key derived from
+        // the group key (Matter Core spec, "Privacy Processing of Outgoing
+        // Messages"): what the header says of them here is not what the
+        // sender wrote, and is replaced below once a key has uncovered them.
+        // The Message Flags, the Session ID and the Security Flags are in the
+        // clear, so the layout of the header is known.
+        let privacy = packet.header.plain.is_privacy();
+
+        let mut src_nodeid = packet
             .header
             .plain
             .get_src_nodeid()
             .ok_or(ErrorCode::InvalidData)?;
         // Either DSIZ = 2 (groupcast) or DSIZ = 1 (unicast to us, MCSP-style).
         // Anything else is malformed.
-        let dst_group_id = packet.header.plain.get_dst_groupcast_nodeid();
-        let dst_unicast_nodeid = packet.header.plain.get_dst_unicast_nodeid();
+        let mut dst_group_id = packet.header.plain.get_dst_groupcast_nodeid();
+        let mut dst_unicast_nodeid = packet.header.plain.get_dst_unicast_nodeid();
 
         if dst_group_id.is_none() && dst_unicast_nodeid.is_none() {
             return Err(ErrorCode::InvalidData.into());
         }
 
         let expected_sess_id = packet.header.plain.sess_id;
-        let msg_ctr = packet.header.plain.ctr;
+        let mut msg_ctr = packet.header.plain.ctr;
         let is_control = packet.header.plain.is_control_msg();
 
-        debug!(
-            "Group: Attempting decrypt for PEER={:?} SID=0x{:04x}, GRP={:?}, DSTU={:?}, SRC=0x{:016x}, CTR={}, C={}",
-            packet.peer,
-            expected_sess_id,
-            dst_group_id,
-            dst_unicast_nodeid,
-            src_nodeid,
-            msg_ctr,
-            is_control
-        );
+        if privacy {
+            debug!(
+                "Group: Attempting decrypt for PEER={:?} SID=0x{:04x}, C={}, header obfuscated",
+                packet.peer, expected_sess_id, is_control
+            );
+        } else {
+            debug!(
+                "Group: Attempting decrypt for PEER={:?} SID=0x{:04x}, GRP={:?}, DSTU={:?}, SRC=0x{:016x}, CTR={}, C={}",
+                packet.peer,
+                expected_sess_id,
+                dst_group_id,
+                dst_unicast_nodeid,
+                src_nodeid,
+                msg_ctr,
+                is_control
+            );
+        }
 
         // Parse the plain header to determine encrypted portion offset
         let mut pb = ParseBuf::new(&mut packet.buf[packet.payload_start..]);
@@ -1866,6 +1882,19 @@ impl Sessions {
         }
 
         saved_encrypted[..encrypted_len].copy_from_slice(pb.as_slice());
+
+        // The header as it arrived, to put it back before every attempt to
+        // uncover it and when no key fits. A message that is too short to
+        // carry a MIC cannot be uncovered at all, and is dropped before any
+        // key is derived for it.
+        let mut saved_hdr = [0u8; PlainHdr::MAX_LEN];
+        let hdr_len = encrypted_offset;
+        if privacy {
+            if hdr_len > saved_hdr.len() || encrypted_len < crate::crypto::AEAD_TAG_LEN {
+                return Err(ErrorCode::InvalidData.into());
+            }
+            saved_hdr[..hdr_len].copy_from_slice(pb.parsed_as_slice());
+        }
 
         // Derive keys on-the-fly and try each one. When a key decrypts,
         // we remember its operational key material so we can copy it
@@ -1884,6 +1913,10 @@ impl Sessions {
             fabric_node_id: u64,
             op_key: CanonAeadKey,
             payload_range: (usize, usize),
+            // What the header says once it is uncovered; for a message
+            // without privacy, what it said from the start.
+            src_nodeid: u64,
+            msg_ctr: u32,
         }
 
         let mut group_key_found: Option<GroupKeyFound> = None;
@@ -1893,7 +1926,137 @@ impl Sessions {
         // for Groupcast testing-mode diagnostics.
         let mut key_attempted = false;
 
-        'outer: for fabric in fabrics.iter() {
+        // A message with privacy does not say which group it is for until a
+        // key has uncovered its header, so the candidates are the key sets
+        // of every fabric, each of them once however many groups it is
+        // mapped to. The Session ID is in the clear: a key whose Group
+        // Session ID differs costs its two key derivations and nothing else,
+        // and for a key that matches the header is uncovered (one more key
+        // derivation and one AES block or two) before the message is
+        // authenticated as without privacy.
+        'private: for fabric in fabrics.iter().filter(|_| privacy) {
+            let fab_idx = fabric.fab_idx();
+            let compressed_fabric_id = fabric.compressed_fabric_id();
+            let fabric_node_id = fabric.node_id();
+
+            for key_set_entry in fabric.groups().key_set_iter() {
+                for epoch_key_entry in key_set_entry.epoch_keys.iter() {
+                    let mut temp_key_set = KeySet::new();
+
+                    if temp_key_set
+                        .update(
+                            &crypto,
+                            epoch_key_entry.epoch_key.reference(),
+                            &compressed_fabric_id,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+
+                    let op_key_ref = temp_key_set.op_key();
+
+                    let Ok(session_id) = derive_group_session_id(&crypto, op_key_ref) else {
+                        continue;
+                    };
+
+                    if session_id != expected_sess_id {
+                        continue;
+                    }
+
+                    key_attempted = true;
+
+                    // Uncover the header with this key, and read it again
+                    let msg_start = packet.payload_start;
+                    packet.buf[msg_start..msg_start + hdr_len]
+                        .copy_from_slice(&saved_hdr[..hdr_len]);
+                    let mic_start = encrypted_len - crate::crypto::AEAD_TAG_LEN;
+                    if privacy_crypt(
+                        &crypto,
+                        op_key_ref,
+                        expected_sess_id,
+                        &saved_encrypted[mic_start..encrypted_len],
+                        &mut packet.buf[msg_start + PlainHdr::PRIVACY_OFFSET..msg_start + hdr_len],
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+
+                    let mut pb = ParseBuf::new(&mut packet.buf[msg_start..]);
+                    if packet.header.plain.decode(&mut pb).is_err() {
+                        continue;
+                    }
+
+                    let Some(uncovered_src) = packet.header.plain.get_src_nodeid() else {
+                        continue;
+                    };
+                    let uncovered_group = packet.header.plain.get_dst_groupcast_nodeid();
+                    let uncovered_unicast = packet.header.plain.get_dst_unicast_nodeid();
+
+                    // As without privacy: a groupcast message needs the key
+                    // set mapped to its group, a unicast (MCSP) message our
+                    // node id in this fabric and any mapping of the key set.
+                    let effective_group_id = match (uncovered_group, uncovered_unicast) {
+                        (Some(gid), _) => fabric
+                            .groups()
+                            .key_map_iter()
+                            .any(|map_entry| {
+                                map_entry.group_id == gid
+                                    && map_entry.group_key_set_id == key_set_entry.group_key_set_id
+                            })
+                            .then_some(gid),
+                        (None, Some(dst_node)) if dst_node == fabric_node_id => fabric
+                            .groups()
+                            .key_map_iter()
+                            .find(|map_entry| {
+                                map_entry.group_key_set_id == key_set_entry.group_key_set_id
+                            })
+                            .map(|map_entry| map_entry.group_id),
+                        _ => None,
+                    };
+                    let Some(effective_group_id) = effective_group_id else {
+                        continue;
+                    };
+
+                    if let Some(payload_range) = Self::try_group_decrypt(
+                        &crypto,
+                        packet,
+                        &saved_encrypted[..encrypted_len],
+                        encrypted_offset,
+                        op_key_ref,
+                        uncovered_src,
+                    ) {
+                        let mut op_key_owned = crate::crypto::AEAD_KEY_ZEROED;
+                        op_key_owned.load(op_key_ref);
+                        group_key_found = Some(GroupKeyFound {
+                            fab_idx,
+                            group_id: effective_group_id,
+                            fabric_node_id,
+                            op_key: op_key_owned,
+                            payload_range,
+                            src_nodeid: uncovered_src,
+                            msg_ctr: packet.header.plain.ctr,
+                        });
+
+                        break 'private;
+                    }
+                }
+            }
+        }
+
+        if privacy && group_key_found.is_none() {
+            // No key fits: the packet is again what arrived, for whoever
+            // looks at it after the failure.
+            let msg_start = packet.payload_start;
+            packet.buf[msg_start..msg_start + hdr_len].copy_from_slice(&saved_hdr[..hdr_len]);
+            packet.buf[msg_start + hdr_len..msg_start + hdr_len + encrypted_len]
+                .copy_from_slice(&saved_encrypted[..encrypted_len]);
+            let mut pb = ParseBuf::new(&mut packet.buf[msg_start..]);
+            packet.header.plain.decode(&mut pb)?;
+        }
+
+        'outer: for fabric in fabrics.iter().filter(|_| !privacy) {
             // For unicast (MCSP) messages the destination Node ID must
             // match one of our fabric identities; skip fabrics whose
             // node id doesn't match, to avoid pointlessly trying keys
@@ -1967,6 +2130,8 @@ impl Sessions {
                             fabric_node_id,
                             op_key: op_key_owned,
                             payload_range,
+                            src_nodeid,
+                            msg_ctr,
                         });
 
                         break 'outer;
@@ -1976,10 +2141,17 @@ impl Sessions {
         }
 
         if group_key_found.is_none() {
-            debug!(
-                "Group: No key could decrypt the message (SID=0x{:04x}, GRP={:?}, DSTU={:?})",
-                expected_sess_id, dst_group_id, dst_unicast_nodeid
-            );
+            if privacy {
+                debug!(
+                    "Group: No key could uncover and decrypt the message (SID=0x{:04x})",
+                    expected_sess_id
+                );
+            } else {
+                debug!(
+                    "Group: No key could decrypt the message (SID=0x{:04x}, GRP={:?}, DSTU={:?})",
+                    expected_sess_id, dst_group_id, dst_unicast_nodeid
+                );
+            }
         }
 
         // `NoSession` = no candidate key was available for this message;
@@ -1993,11 +2165,24 @@ impl Sessions {
             fabric_node_id,
             op_key,
             payload_range,
+            src_nodeid: found_src_nodeid,
+            msg_ctr: found_msg_ctr,
         } = group_key_found.ok_or(if key_attempted {
             ErrorCode::InvalidSignature
         } else {
             ErrorCode::NoSession
         })?;
+
+        src_nodeid = found_src_nodeid;
+        msg_ctr = found_msg_ctr;
+        if privacy {
+            dst_group_id = packet.header.plain.get_dst_groupcast_nodeid();
+            dst_unicast_nodeid = packet.header.plain.get_dst_unicast_nodeid();
+            debug!(
+                "Group: Header uncovered: GRP={:?}, DSTU={:?}, SRC=0x{:016x}, CTR={}",
+                dst_group_id, dst_unicast_nodeid, src_nodeid, msg_ctr
+            );
+        }
 
         // Only data messages participate in this dedup: control
         // messages (`C = 1`) live on a separate control-counter space
@@ -2535,6 +2720,75 @@ impl fmt::Display for Sessions {
     }
 }
 
+/// Obfuscate or uncover - the operation is its own inverse - the part of a
+/// message header that privacy covers: the Message Counter and the node ids
+/// that follow it.
+///
+/// ```text
+/// PrivacyKey = Crypto_KDF(
+///     InputKey = OperationalGroupKey,
+///     Salt = [],
+///     Info = "PrivacyKey",
+///     Length = CRYPTO_SYMMETRIC_KEY_LENGTH_BITS
+/// )
+/// PrivacyNonce = SessionID (big-endian) || MIC[5..16]
+/// ```
+///
+/// The cipher is AES-CTR with the counter blocks of AES-CCM, which is what
+/// an AES-CCM encryption without additional data does to its input: the
+/// AEAD of the crypto backend is used for it and the tag it computes
+/// discarded.
+///
+/// `mic` is the MIC of the message, `covered` the bytes of the header from
+/// [`PlainHdr::PRIVACY_OFFSET`] to its end.
+pub(crate) fn privacy_crypt<C: Crypto>(
+    crypto: C,
+    op_key: CanonAeadKeyRef<'_>,
+    sess_id: u16,
+    mic: &[u8],
+    covered: &mut [u8],
+) -> Result<(), Error> {
+    use crate::crypto::Aead as _;
+
+    const PRIVACY_KEY_INFO: &[u8] = b"PrivacyKey";
+    const MIC_FRAGMENT_OFFSET: usize = 5;
+    // Message Counter, Source Node ID and the longer of the destinations
+    const MAX_COVERED: usize = 4 + 8 + 8;
+
+    if mic.len() != crate::crypto::AEAD_TAG_LEN || covered.len() > MAX_COVERED {
+        return Err(ErrorCode::InvalidData.into());
+    }
+
+    let mut privacy_key = crate::crypto::AEAD_KEY_ZEROED;
+    crypto
+        .kdf()?
+        .expand(&[], op_key, PRIVACY_KEY_INFO, &mut privacy_key)
+        .map_err(|_| ErrorCode::InvalidData)?;
+
+    let mut nonce = crate::crypto::AEAD_NONCE_ZEROED;
+    {
+        let nonce = nonce.access_mut();
+        nonce[..2].copy_from_slice(&sess_id.to_be_bytes());
+        nonce[2..].copy_from_slice(&mic[MIC_FRAGMENT_OFFSET..]);
+    }
+
+    let mut data = [0u8; MAX_COVERED + crate::crypto::AEAD_TAG_LEN];
+    let len = covered.len();
+    data[..len].copy_from_slice(covered);
+
+    crypto.aead()?.encrypt_in_place(
+        privacy_key.reference(),
+        nonce.reference(),
+        &[],
+        &mut data[..len + crate::crypto::AEAD_TAG_LEN],
+        len,
+    )?;
+
+    covered.copy_from_slice(&data[..len]);
+
+    Ok(())
+}
+
 /// Derive the Group Session ID from an operational group key.
 ///
 /// Per Matter Spec:
@@ -2654,6 +2908,427 @@ mod tests {
             rx > give_up,
             "receive timeout {rx}ms must exceed the retransmission give-up {give_up}ms"
         );
+    }
+
+    /// The "private group message" of the Matter SDK's transport tests
+    /// (connectedhomeip, `src/transport/tests/TestSessionManagerDispatch.cpp`):
+    /// the message as it is on the wire, the same message with its header
+    /// uncovered, and the operational group key that secures both.
+    mod sdk_private_group_message {
+        pub const ON_THE_WIRE: [u8; 40] = [
+            0x06, 0x7d, 0xdb, 0x81, 0xd9, 0x26, 0xaf, 0xce, 0x24, 0xc8, 0xa0, 0x98, 0x1b, 0xdd,
+            0x44, 0xf4, 0xe7, 0x30, 0x2b, 0x2f, 0x91, 0x5a, 0x66, 0xc9, 0x59, 0x62, 0x90, 0xeb,
+            0xe4, 0x40, 0x82, 0x17, 0xb3, 0xc0, 0xc9, 0x21, 0xa2, 0xfc, 0xa4, 0xe1,
+        ];
+        pub const UNCOVERED: [u8; 40] = [
+            0x06, 0x7d, 0xdb, 0x81, 0x79, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x2b, 0x2f, 0x91, 0x5a, 0x66, 0xc9, 0x59, 0x62, 0x90, 0xeb,
+            0xe4, 0x40, 0x82, 0x17, 0xb3, 0xc0, 0xc9, 0x21, 0xa2, 0xfc, 0xa4, 0xe1,
+        ];
+        /// The header and the protocol header in the clear.
+        pub const PLAIN: [u8; 24] = [
+            0x06, 0x7d, 0xdb, 0x81, 0x79, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x01, 0x64, 0xee, 0x0e, 0x20, 0x7d,
+        ];
+        pub const OP_KEY: [u8; 16] = [
+            0xca, 0x92, 0xd7, 0xa0, 0x94, 0x2d, 0x1a, 0x51, 0x1a, 0x0e, 0x26, 0xad, 0x07, 0x4f,
+            0x4c, 0x2f,
+        ];
+        pub const SESSION_ID: u16 = 0xdb7d;
+        pub const HDR_LEN: usize = 18;
+        pub const SRC_NODE_ID: u64 = 1;
+        pub const GROUP_ID: u16 = 2;
+        pub const MSG_CTR: u32 = 0x1234_5679;
+    }
+
+    fn sdk_op_key() -> CanonAeadKey {
+        let mut op_key = AEAD_KEY_ZEROED;
+        unwrap!(op_key.try_load_from_slice(&sdk_private_group_message::OP_KEY));
+        op_key
+    }
+
+    /// The header of the SDK's private group message is uncovered to what
+    /// the SDK says it is, the message then authenticates and decrypts with
+    /// the group key, and covering the header again gives the message as it
+    /// was on the wire.
+    #[test]
+    fn privacy_uncovers_the_sdk_private_group_message() {
+        use sdk_private_group_message as vector;
+
+        let crypto = test_only_crypto();
+        let op_key = sdk_op_key();
+        assert_eq!(
+            unwrap!(derive_group_session_id(&crypto, op_key.reference())),
+            vector::SESSION_ID
+        );
+
+        let mut message = vector::ON_THE_WIRE;
+        let mic: [u8; 16] = unwrap!(message[24..].try_into());
+        unwrap!(privacy_crypt(
+            &crypto,
+            op_key.reference(),
+            vector::SESSION_ID,
+            &mic,
+            &mut message[PlainHdr::PRIVACY_OFFSET..vector::HDR_LEN],
+        ));
+        assert_eq!(message, vector::UNCOVERED);
+
+        let mut hdr = PacketHdr::new();
+        let mut pb = ParseBuf::new(&mut message);
+        unwrap!(hdr.plain.decode(&mut pb));
+        assert!(hdr.plain.is_privacy());
+        assert_eq!(hdr.plain.ctr, vector::MSG_CTR);
+        assert_eq!(hdr.plain.get_src_nodeid(), Some(vector::SRC_NODE_ID));
+        assert_eq!(hdr.plain.get_dst_groupcast_nodeid(), Some(vector::GROUP_ID));
+        unwrap!(hdr.decode_remaining(
+            &crypto,
+            Some(op_key.reference()),
+            vector::SRC_NODE_ID,
+            &mut pb
+        ));
+        let (start, end) = pb.slice_range();
+        assert_eq!(start, end, "the message has no payload");
+        assert_eq!(message[..start], vector::PLAIN);
+
+        let mut message = vector::UNCOVERED;
+        unwrap!(privacy_crypt(
+            &crypto,
+            op_key.reference(),
+            vector::SESSION_ID,
+            &mic,
+            &mut message[PlainHdr::PRIVACY_OFFSET..vector::HDR_LEN],
+        ));
+        assert_eq!(message, vector::ON_THE_WIRE);
+    }
+
+    /// What is no MIC, or more than a header can hold, is refused and not
+    /// indexed into.
+    #[test]
+    fn privacy_refuses_what_has_not_the_shape() {
+        let crypto = test_only_crypto();
+        let op_key = sdk_op_key();
+
+        let mut covered = [0u8; 14];
+        for mic_len in [0, 5, 15, 17] {
+            assert!(privacy_crypt(
+                &crypto,
+                op_key.reference(),
+                1,
+                &[0u8; 17][..mic_len],
+                &mut covered
+            )
+            .is_err());
+        }
+        assert!(privacy_crypt(&crypto, op_key.reference(), 1, &[0u8; 16], &mut [0u8; 21]).is_err());
+        unwrap!(privacy_crypt(
+            &crypto,
+            op_key.reference(),
+            1,
+            &[0u8; 16],
+            &mut []
+        ));
+    }
+
+    #[cfg(feature = "groups")]
+    mod private_group_rx {
+        use crate::crypto::{test_only_crypto, CanonAeadKey, AEAD_KEY_ZEROED};
+        use crate::fabric::{Fabrics, GroupKeyMapping};
+        use crate::group_keys::{GroupEpochKeyEntry, GroupKeySet, KeySet};
+        use crate::im::PROTO_ID_INTERACTION_MODEL;
+        use crate::plain_hdr::SecFlags;
+
+        use super::super::*;
+
+        const GROUP: u16 = 0x0101;
+        const OTHER_GROUP: u16 = 0x0102;
+        const KEY_SET: u16 = 0x01a1;
+        const SRC: u64 = 0x0001_b669;
+        const EPOCH_KEYS: [[u8; 16]; 3] = [[0xa1; 16], [0xb2; 16], [0xc3; 16]];
+        const PAYLOAD: [u8; 2] = [0x15, 0x18];
+
+        /// Two fabrics; the second has `KEY_SET` with all of `EPOCH_KEYS`,
+        /// mapped to `GROUP`.
+        fn fabrics() -> Fabrics {
+            let mut fabrics = Fabrics::new();
+            unwrap!(fabrics.add_with_post_init(|_| Ok(())));
+            let fabric = unwrap!(fabrics.add_with_post_init(|_| Ok(())));
+            let mut key_set = GroupKeySet {
+                group_key_set_id: KEY_SET,
+                ..Default::default()
+            };
+            for (index, epoch_key) in EPOCH_KEYS.iter().enumerate() {
+                let mut entry = GroupEpochKeyEntry {
+                    epoch_key: Default::default(),
+                    epoch_start_time: 1 + index as u64,
+                };
+                unwrap!(entry.epoch_key.try_load_from_slice(epoch_key));
+                unwrap!(key_set.epoch_keys.push(entry));
+            }
+            unwrap!(fabric.groups_mut().key_set_add(key_set));
+            unwrap!(fabric.groups_mut().key_map_add(GroupKeyMapping {
+                group_id: GROUP,
+                group_key_set_id: KEY_SET,
+            }));
+            fabrics
+        }
+
+        /// The operational key of `epoch_key` in the second fabric of
+        /// [`fabrics`], and its Group Session ID.
+        fn op_key(fabrics: &Fabrics, epoch_key: &[u8; 16]) -> (CanonAeadKey, u16) {
+            let crypto = test_only_crypto();
+            let compressed_fabric_id = unwrap!(fabrics.iter().nth(1)).compressed_fabric_id();
+            let mut epoch = AEAD_KEY_ZEROED;
+            unwrap!(epoch.try_load_from_slice(epoch_key));
+            let mut key_set = KeySet::new();
+            unwrap!(key_set.update(&crypto, epoch.reference(), &compressed_fabric_id));
+            let mut op_key = AEAD_KEY_ZEROED;
+            op_key.load(key_set.op_key());
+            let sess_id = unwrap!(derive_group_session_id(&crypto, op_key.reference()));
+            (op_key, sess_id)
+        }
+
+        /// A group data message for `group` as a sender with `op_key`
+        /// puts it on the wire, with or without privacy.
+        fn message(
+            op_key: &CanonAeadKey,
+            sess_id: u16,
+            group: u16,
+            ctr: u32,
+            privacy: bool,
+        ) -> Packet<256> {
+            let mut buf = [0; 256];
+            let mut wb =
+                WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
+            unwrap!(wb.append(&PAYLOAD));
+
+            let mut hdr = PacketHdr::new();
+            hdr.plain.sess_id = sess_id;
+            hdr.plain.ctr = ctr;
+            hdr.plain.sec_flags |= SecFlags::GROUP_SESSION;
+            hdr.plain.set_privacy(privacy);
+            hdr.plain.set_src_nodeid(Some(SRC));
+            hdr.plain.set_dst_groupcast_nodeid(Some(group));
+            hdr.proto.exch_id = 7;
+            hdr.proto.proto_id = PROTO_ID_INTERACTION_MODEL;
+            hdr.proto.proto_opcode = 8;
+            hdr.proto.set_initiator();
+            unwrap!(hdr.encode(test_only_crypto(), Some(op_key.reference()), SRC, &mut wb));
+
+            received(wb.as_slice())
+        }
+
+        /// `bytes` as the transport hands a received message on: in the
+        /// buffer, with the header read as far as it is in the clear.
+        fn received(bytes: &[u8]) -> Packet<256> {
+            let mut packet = Packet::new();
+            unwrap!(packet.buf.extend_from_slice(bytes));
+            let mut pb = ParseBuf::new(&mut packet.buf[..]);
+            unwrap!(packet.header.plain.decode(&mut pb));
+            packet
+        }
+
+        fn receive(
+            sessions: &mut Sessions,
+            fabrics: &Fabrics,
+            packet: &mut Packet<256>,
+        ) -> Result<(u16, u64, (usize, usize)), ErrorCode> {
+            sessions
+                .get_or_create_for_group_rx(test_only_crypto(), fabrics, packet)
+                .map(|(session, range)| {
+                    let SessionMode::Group { group_id, .. } = session.get_session_mode() else {
+                        panic!("a group session");
+                    };
+                    (*group_id, unwrap!(session.get_peer_node_id()), range)
+                })
+                .map_err(|e| e.code())
+        }
+
+        /// A message with privacy is uncovered, authenticated and
+        /// decrypted with every epoch key of the key set, and what the
+        /// session and the header then say is what the sender wrote. The
+        /// same message a second time is a duplicate by its real counter.
+        #[test]
+        fn a_private_message_is_read_like_a_plain_one() {
+            let fabrics = fabrics();
+
+            for (index, epoch_key) in EPOCH_KEYS.iter().enumerate() {
+                let (op_key, sess_id) = op_key(&fabrics, epoch_key);
+                let ctr = 0x4000_0000 + index as u32;
+                let mut sessions = Sessions::new();
+
+                let mut plain = message(&op_key, sess_id, GROUP, ctr, false);
+                let mut private = message(&op_key, sess_id, GROUP, ctr + 1, true);
+                assert!(private.header.plain.is_privacy());
+                assert_ne!(
+                    private.header.plain.ctr,
+                    ctr + 1,
+                    "the counter is obfuscated"
+                );
+                assert_ne!(plain.buf[4..18], private.buf[4..18]);
+
+                let expected = receive(&mut sessions, &fabrics, &mut plain);
+                assert_eq!(
+                    expected.map(|(group, src, _)| (group, src)),
+                    Ok((GROUP, SRC))
+                );
+                let got = receive(&mut sessions, &fabrics, &mut private);
+                assert_eq!(got, expected);
+
+                assert_eq!(private.header.plain.ctr, ctr + 1);
+                assert_eq!(private.header.plain.get_src_nodeid(), Some(SRC));
+                assert_eq!(private.header.plain.get_dst_groupcast_nodeid(), Some(GROUP));
+                let (start, end) = unwrap!(got).2;
+                assert_eq!(private.buf[start..end], PAYLOAD);
+
+                let mut again = message(&op_key, sess_id, GROUP, ctr + 1, true);
+                assert_eq!(
+                    receive(&mut sessions, &fabrics, &mut again),
+                    Err(ErrorCode::Duplicate)
+                );
+            }
+        }
+
+        /// A message whose key the node does not have, or whose key set is
+        /// not mapped to the group it names, is dropped, and the packet is
+        /// left as it arrived.
+        #[test]
+        fn a_private_message_without_a_fitting_key_is_dropped() {
+            let fabrics = fabrics();
+            let (op_key, sess_id) = op_key(&fabrics, &EPOCH_KEYS[0]);
+            let mut sessions = Sessions::new();
+
+            // A key of somebody else, under a Session ID of ours
+            let mut foreign = AEAD_KEY_ZEROED;
+            unwrap!(foreign.try_load_from_slice(&[0x5a; 16]));
+            let mut packet = message(&foreign, sess_id, GROUP, 1, true);
+            let arrived = packet.buf.clone();
+            assert_eq!(
+                receive(&mut sessions, &fabrics, &mut packet),
+                Err(ErrorCode::InvalidSignature)
+            );
+            assert_eq!(packet.buf[..], arrived[..]);
+
+            // A Session ID that no key of ours has
+            let mut packet = message(&op_key, sess_id ^ 0x0101, GROUP, 2, true);
+            assert_eq!(
+                receive(&mut sessions, &fabrics, &mut packet),
+                Err(ErrorCode::NoSession)
+            );
+
+            // Our key, for a group it is not mapped to
+            let mut packet = message(&op_key, sess_id, OTHER_GROUP, 3, true);
+            let arrived = packet.buf.clone();
+            assert_eq!(
+                receive(&mut sessions, &fabrics, &mut packet),
+                Err(ErrorCode::InvalidSignature)
+            );
+            assert_eq!(packet.buf[..], arrived[..]);
+            assert_ne!(
+                packet.header.plain.get_dst_groupcast_nodeid(),
+                Some(OTHER_GROUP),
+                "the header is as obfuscated as it arrived"
+            );
+
+            // And nothing of the above taught the node a counter
+            let mut packet = message(&op_key, sess_id, GROUP, 1, true);
+            assert!(receive(&mut sessions, &fabrics, &mut packet).is_ok());
+        }
+
+        /// A private message addressed to the node itself, as a counter
+        /// synchronisation request is, is read with any mapped key set of
+        /// the fabric whose node id it names, and with no other.
+        #[test]
+        fn a_private_unicast_message_is_read_for_our_node_id() {
+            let fabrics = fabrics();
+            let (op_key, sess_id) = op_key(&fabrics, &EPOCH_KEYS[2]);
+            let node_id = unwrap!(fabrics.iter().nth(1)).node_id();
+
+            let to = |dst: u64, ctr: u32| {
+                let mut buf = [0; 256];
+                let mut wb =
+                    WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
+                unwrap!(wb.append(&PAYLOAD));
+                let mut hdr = PacketHdr::new();
+                hdr.plain.sess_id = sess_id;
+                hdr.plain.ctr = ctr;
+                hdr.plain.sec_flags |= SecFlags::GROUP_SESSION;
+                hdr.plain.set_control_msg(true);
+                hdr.plain.set_privacy(true);
+                hdr.plain.set_src_nodeid(Some(SRC));
+                hdr.plain.set_dst_unicast_nodeid(Some(dst));
+                hdr.proto.exch_id = 7;
+                hdr.proto.set_initiator();
+                unwrap!(hdr.encode(test_only_crypto(), Some(op_key.reference()), SRC, &mut wb));
+                received(wb.as_slice())
+            };
+
+            let mut sessions = Sessions::new();
+            let mut packet = to(node_id, 5);
+            assert_eq!(
+                receive(&mut sessions, &fabrics, &mut packet).map(|(group, src, _)| (group, src)),
+                Ok((GROUP, SRC))
+            );
+            assert_eq!(packet.header.plain.get_dst_unicast_nodeid(), Some(node_id));
+
+            let mut packet = to(node_id ^ 0x77, 6);
+            assert_eq!(
+                receive(&mut sessions, &fabrics, &mut packet),
+                Err(ErrorCode::InvalidSignature)
+            );
+        }
+
+        /// A private message that is cut short, changed in any byte, or
+        /// nothing but noise is dropped and never panics.
+        #[test]
+        fn a_damaged_private_message_is_dropped() {
+            let fabrics = fabrics();
+            let (op_key, sess_id) = op_key(&fabrics, &EPOCH_KEYS[1]);
+            let mut sessions = Sessions::new();
+            let intact = message(&op_key, sess_id, GROUP, 9, true);
+            let bytes = intact.buf.clone();
+
+            // Every length down to the bare header
+            for len in 18..bytes.len() {
+                let mut packet = received(&bytes[..len]);
+                assert!(
+                    receive(&mut sessions, &fabrics, &mut packet).is_err(),
+                    "accepted with {len} of {} bytes",
+                    bytes.len()
+                );
+            }
+
+            // Every byte after the Session ID, changed
+            for at in 3..bytes.len() {
+                let mut changed = bytes.clone();
+                changed[at] ^= 0x10;
+                let mut packet = Packet::new();
+                unwrap!(packet.buf.extend_from_slice(&changed));
+                let mut pb = ParseBuf::new(&mut packet.buf[..]);
+                if packet.header.plain.decode(&mut pb).is_err()
+                    || !packet.header.plain.is_group_session()
+                {
+                    // Not a group message any more: never gets here
+                    continue;
+                }
+                assert!(
+                    receive(&mut sessions, &fabrics, &mut packet).is_err(),
+                    "accepted with byte {at} changed"
+                );
+            }
+
+            // Noise under the Session ID of a key of ours
+            let mut noise = [0u8; 64];
+            for (at, byte) in noise.iter_mut().enumerate() {
+                *byte = (at as u8).wrapping_mul(151).wrapping_add(43);
+            }
+            noise[..4].copy_from_slice(&bytes[..4]);
+            let mut packet = received(&noise);
+            assert!(receive(&mut sessions, &fabrics, &mut packet).is_err());
+
+            // The intact message still gets through after all of that
+            let mut packet = received(&bytes);
+            assert!(receive(&mut sessions, &fabrics, &mut packet).is_ok());
+        }
     }
 
     #[test]

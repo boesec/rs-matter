@@ -39,10 +39,10 @@ bitflags::bitflags! {
         /// Control message. Messages with this bit use the peer's control
         /// message counter (not the data counter) for AEAD-nonce framing.
         const CONTROL_MSG = 0x40;
-        /// Privacy-encoded message. Not currently produced or accepted by
-        /// this crate; the bit is declared so an incoming value survives
-        /// a round-trip through the bitflag rather than triggering
-        /// `from_bits`-fails.
+        /// Privacy-encoded message: the Message Counter and the node ids of
+        /// the header are obfuscated with a key derived from the group key.
+        /// Read for group messages; sent only where the sender asks for it
+        /// (`PlainHdr::set_privacy`).
         const PRIVACY = 0x80;
     }
 }
@@ -118,6 +118,10 @@ pub struct PlainHdr {
 }
 
 impl PlainHdr {
+    /// Where the part of the header starts that privacy covers: after the
+    /// Message Flags, the Session ID and the Security Flags.
+    pub const PRIVACY_OFFSET: usize = 1 + 2 + 1;
+
     pub const MAX_LEN: usize =
         // [optional] msg len only for TCP
         2
@@ -275,10 +279,21 @@ impl PlainHdr {
     }
 
     /// Whether the message declares itself privacy-encoded (Security Flags
-    /// `P` bit). This crate does not yet produce or accept such messages;
-    /// callers may use this to log or reject them explicitly.
+    /// `P` bit): on the wire, its Message Counter and node ids are
+    /// obfuscated. Such a message is read when it is a group message, and
+    /// dropped otherwise.
     pub fn is_privacy(&self) -> bool {
         self.sec_flags.contains(SecFlags::PRIVACY)
+    }
+
+    /// Ask for the header of this message to be obfuscated when it is
+    /// encoded with a group key.
+    pub fn set_privacy(&mut self, privacy: bool) {
+        if privacy {
+            self.sec_flags |= SecFlags::PRIVACY;
+        } else {
+            self.sec_flags.remove(SecFlags::PRIVACY);
+        }
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -483,7 +498,7 @@ mod tests {
         assert!(decoded.is_control_msg());
         assert!(decoded.is_encrypted());
 
-        // The privacy bit has no setter but survives decoding.
+        // The privacy bit survives decoding.
         let (mut buf, len) = encode(&hdr);
         buf[3] |= SecFlags::PRIVACY.bits();
         let (decoded, _) = unwrap!(decode(&mut buf[..len]));
