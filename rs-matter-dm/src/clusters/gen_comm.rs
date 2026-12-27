@@ -238,17 +238,19 @@ impl<'a> GenCommHandler<'a> {
 
     /// Check that the fail-safe is armed for the fabric of this session.
     ///
-    /// A fail-safe armed by another fabric fails with `InvalidAuthentication`,
-    /// the status that the General Commissioning cluster gives for it.
-    // Not inlined, so that `with_armed_failsafe_ex`, which is generic and is
+    /// A fail-safe armed by another fabric fails with `other_fabric`.
+    // Not inlined, so that `with_failsafe_of_fabric`, which is generic and is
     // copied for each command that calls it, does not copy this too.
     #[inline(never)]
-    fn check_armed(failsafe: &FailSafe, session_mode: &SessionMode) -> Result<(), Error> {
+    fn check_armed(
+        failsafe: &FailSafe,
+        session_mode: &SessionMode,
+        other_fabric: FailSafeErrorCode,
+    ) -> Result<(), Error> {
         failsafe.check_armed(session_mode).map_err(|err| -> Error {
             match err.code() {
                 FailSafeErrorCode::ArmedForOtherFabric => {
-                    FailSafeError::from(err.convert(FailSafeErrorCode::InvalidAuthentication))
-                        .into()
+                    FailSafeError::from(err.convert(other_fabric)).into()
                 }
                 _ => err.into(),
             }
@@ -258,10 +260,26 @@ impl<'a> GenCommHandler<'a> {
     /// Execute the provided closure after checking that the failsafe is armed for the
     /// fabric of this session.
     ///
-    /// If the check fail, an appropriate error is returned.
+    /// If the check fail, an appropriate error is returned. To the commands that need
+    /// the fail-safe, one armed by another fabric is as good as none: `FAILSAFE_REQUIRED`.
     pub(crate) fn with_armed_failsafe_ex<'m, F, T, E>(
         matter: &'m Matter<'m>,
         ctx: impl OperationContext,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: FnOnce(&mut MatterState, &mut dyn FnMut()) -> Result<T, E>,
+        E: From<Error>,
+    {
+        Self::with_failsafe_of_fabric(matter, ctx, FailSafeErrorCode::FailSafeRequired, f)
+    }
+
+    /// Like [`Self::with_armed_failsafe_ex`], with the error for a fail-safe that is
+    /// armed by another fabric.
+    fn with_failsafe_of_fabric<'m, F, T, E>(
+        matter: &'m Matter<'m>,
+        ctx: impl OperationContext,
+        other_fabric: FailSafeErrorCode,
         f: F,
     ) -> Result<T, E>
     where
@@ -273,7 +291,7 @@ impl<'a> GenCommHandler<'a> {
         ctx.transaction_id().with_state_ex(matter, |state| {
             let sess = ctx.transaction_id().session(state.sessions);
 
-            Self::check_armed(state.failsafe, sess.get_session_mode())?;
+            Self::check_armed(state.failsafe, sess.get_session_mode(), other_fabric)?;
 
             f(state, &mut notify_mdns)
         })
@@ -440,6 +458,13 @@ impl ClusterHandler for GenCommHandler<'_> {
 
             CommissioningErrorEnum::map(ctx.transaction_id().with_state(self.matter, |state| {
                 let sess = ctx.transaction_id().session(state.sessions);
+
+                // Only the fabric that armed the fail-safe ends it: otherwise one
+                // administrator could roll back the commissioning of another
+                if state.failsafe.is_armed() {
+                    state.failsafe.check_armed(sess.get_session_mode())?;
+                }
+
                 let pase_sess_id =
                     matches!(sess.get_session_mode(), SessionMode::Pase { .. }).then(|| sess.id());
 
@@ -563,9 +588,12 @@ impl ClusterHandler for GenCommHandler<'_> {
         // The commissioning fails rather than succeeding without the fabric
         let mut persist = FabricPersist::strict(ctx.kv());
 
-        let status = CommissioningErrorEnum::map(Self::with_armed_failsafe(
+        // Unlike the other commands, this one tells a fail-safe of another fabric
+        // (`InvalidAuthentication`) from one that is not armed (`NoFailSafe`)
+        let status = CommissioningErrorEnum::map(Self::with_failsafe_of_fabric(
             self.matter,
             &ctx,
+            FailSafeErrorCode::InvalidAuthentication,
             |state, notify_mdns| {
                 let sess = ctx.transaction_id().session(state.sessions);
                 // Spec: on
