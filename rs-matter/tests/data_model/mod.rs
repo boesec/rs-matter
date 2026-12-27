@@ -16,6 +16,7 @@
  */
 
 mod acl_and_dataver;
+mod add_noc;
 mod attribute_lists;
 mod attributes;
 mod aux_acl;

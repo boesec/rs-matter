@@ -20,7 +20,8 @@
 use core::num::NonZeroU8;
 
 use crate::acl::{
-    self, Accessor, AclEntry, AuthMode, AuxiliaryType, Target, MAX_ACL_ENTRIES_PER_FABRIC,
+    self, Accessor, AclEntry, AuthMode, AuxiliaryType, SubjectDescriptor, Target,
+    MAX_ACL_ENTRIES_PER_FABRIC,
 };
 use crate::dm::endpoints::ROOT_ENDPOINT_ID;
 use crate::dm::{
@@ -332,16 +333,7 @@ impl ClusterHandler for AclHandler<'_> {
         let mut persist = FabricPersist::new(ctx.kv());
 
         let accessor = Accessor::for_operation(&ctx, self.matter)?;
-        let admin_node_id: Nullable<u64> = match accessor.peer_node_id() {
-            Some(id) => Nullable::some(id),
-            None => Nullable::none(),
-        };
-        let admin_passcode_id: Nullable<u16> =
-            if matches!(accessor.auth_mode(), Some(AuthMode::Pase)) {
-                Nullable::some(0u16)
-            } else {
-                Nullable::none()
-            };
+        let (admin_node_id, admin_passcode_id) = event_admin(&accessor);
 
         let fab_idx = NonZeroU8::new(ctx.attr().fab_idx).ok_or(ErrorCode::UnsupportedAccess)?;
 
@@ -507,8 +499,21 @@ pub fn notify_auxiliary_access_updated(
     .map(|_event_number| ())
 }
 
+/// The `AdminNodeID` and `AdminPasscodeID` of an `AccessControlEntryChanged` event
+/// for a change by `accessor`: its node ID over CASE, passcode 0 over PASE.
+pub(crate) fn event_admin(accessor: &SubjectDescriptor) -> (Nullable<u64>, Nullable<u16>) {
+    let passcode_id = matches!(accessor.auth_mode(), Some(AuthMode::Pase)).then_some(0);
+
+    (
+        Nullable::new(accessor.peer_node_id()),
+        Nullable::new(passcode_id),
+    )
+}
+
 /// Emit one `AccessControlEntryChanged` event with the given change type and
 /// the entry's contents serialized into `LatestValue`.
+///
+/// `admin_node_id` and `admin_passcode_id` are those of [`event_admin`].
 pub(crate) fn emit_acl_entry_changed<E>(
     emitter: E,
     admin_node_id: Nullable<u64>,
@@ -737,7 +742,7 @@ fn auxiliary_type_to_acl(auxiliary_type: AuxiliaryType) -> AccessControlAuxiliar
 mod tests {
     use core::num::NonZeroU8;
 
-    use crate::acl::{AclEntry, AuthMode};
+    use crate::acl::{AclEntry, AuthMode, SubjectDescriptor};
     use crate::dm::clusters::acl::{
         AccessControlEntryStruct, AccessControlEntryStructArrayBuilder, Dataver,
     };
@@ -746,7 +751,8 @@ mod tests {
         ReadReply, ReadReplyInstance, Reply,
     };
     use crate::fabric::Fabrics;
-    use crate::tlv::{get_root_node_struct, TLVElement, TLVTag, TLVWriteParent, ToTLV};
+    use crate::tlv::{get_root_node_struct, Nullable, TLVElement, TLVTag, TLVWriteParent, ToTLV};
+    use crate::transport::session::SessionMode;
     use crate::utils::storage::WriteBuf;
     use crate::utils::sync::blocking::CellMutex;
 
@@ -770,6 +776,24 @@ mod tests {
             &rs_matter_node_core::test_device::TEST_DEV_ATT,
             0,
         )
+    }
+
+    #[test]
+    fn event_admin_names_the_node_over_case_and_the_passcode_over_pase() {
+        let case = SessionMode::Case {
+            fab_idx: FAB_1,
+            cat_ids: Default::default(),
+        };
+        // As `AddNOC` leaves it: PASE, and with the new fabric already
+        let pase = SessionMode::Pase { fab_idx: 1 };
+
+        for (mode, node_id, expected) in [
+            (case, Some(0x1a), (Nullable::some(0x1a), Nullable::none())),
+            (pase, None, (Nullable::none(), Nullable::some(0))),
+        ] {
+            let accessor = SubjectDescriptor::for_session(&mode, node_id, false);
+            assert_eq!(super::event_admin(&accessor), expected);
+        }
     }
 
     #[test]
