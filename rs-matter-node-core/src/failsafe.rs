@@ -644,6 +644,10 @@ impl FailSafe {
         Ok(())
     }
 
+    /// Generate the operational key for an `AddNOC`.
+    ///
+    /// `CSRRequest` can be repeated until a NOC is added or updated, e.g. because
+    /// its response got lost. Only the key of the last one counts.
     pub fn add_csr_req<C: Crypto>(
         &mut self,
         crypto: C,
@@ -652,18 +656,21 @@ impl FailSafe {
         self.check_state(
             session_mode,
             NocFlags::empty(),
-            NocFlags::ADD_CSR_REQ_RECVD | NocFlags::UPDATE_CSR_REQ_RECVD,
+            NocFlags::ADD_NOC_RECVD | NocFlags::UPDATE_NOC_RECVD,
             NocFlags::ADD_CSR_REQ_RECVD,
         )?;
 
         let crypto_secret_key = crypto.generate_secret_key()?;
         crypto_secret_key.write_canon(&mut self.secret_key)?;
 
-        self.add_flags(NocFlags::ADD_CSR_REQ_RECVD);
+        self.set_csr_flag(NocFlags::ADD_CSR_REQ_RECVD);
 
         Ok(self.secret_key.reference())
     }
 
+    /// Generate the operational key for an `UpdateNOC`.
+    ///
+    /// Repeatable like [`Self::add_csr_req`], also after one of that kind.
     pub fn update_csr_req<C: Crypto>(
         &mut self,
         crypto: C,
@@ -675,7 +682,7 @@ impl FailSafe {
         self.check_state(
             session_mode,
             NocFlags::empty(),
-            NocFlags::ADD_CSR_REQ_RECVD | NocFlags::UPDATE_CSR_REQ_RECVD,
+            NocFlags::ADD_NOC_RECVD | NocFlags::UPDATE_NOC_RECVD,
             NocFlags::UPDATE_CSR_REQ_RECVD,
         )?;
 
@@ -683,7 +690,7 @@ impl FailSafe {
             .generate_secret_key()?
             .write_canon(&mut self.secret_key)?;
 
-        self.add_flags(NocFlags::UPDATE_CSR_REQ_RECVD);
+        self.set_csr_flag(NocFlags::UPDATE_CSR_REQ_RECVD);
 
         Ok(self.secret_key.reference())
     }
@@ -1066,6 +1073,16 @@ impl FailSafe {
         Ok(())
     }
 
+    /// Note the kind of the last `CSRRequest`, in place of an earlier one's.
+    fn set_csr_flag(&mut self, flag: NocFlags) {
+        if let State::Armed(ctx) = &mut self.state {
+            ctx.flags
+                .remove(NocFlags::ADD_CSR_REQ_RECVD | NocFlags::UPDATE_CSR_REQ_RECVD);
+        }
+
+        self.add_flags(flag);
+    }
+
     fn add_flags(&mut self, flags: NocFlags) {
         match &mut self.state {
             State::Armed(ctx) => ctx.flags |= flags,
@@ -1098,7 +1115,9 @@ mod tests {
     use crate::session::SessionMode;
     use crate::utils::epoch::UtcTime;
 
-    use super::{Expiry, FailSafe, FailSafeError, FailSafeErrorCode, DEFAULT_FAILSAFE_EXPIRY_SECS};
+    use super::{
+        Expiry, FailSafe, FailSafeError, FailSafeErrorCode, NocFlags, DEFAULT_FAILSAFE_EXPIRY_SECS,
+    };
 
     fn pase(fab_idx: u8) -> SessionMode {
         SessionMode::Pase { fab_idx }
@@ -1581,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn add_csr_req_is_once_per_context_and_pase_cannot_update() {
+    fn add_csr_req_is_repeatable_and_pase_cannot_update() {
         let crypto = test_only_crypto();
 
         let mut fs = FailSafe::new();
@@ -1599,10 +1618,10 @@ mod tests {
         let key = CanonPkcSecretKey::new_from_ref(fs.add_csr_req(&crypto, &pase(0)).unwrap());
         assert_ne!(key.access(), &[0u8; PKC_CANON_SECRET_KEY_LEN]);
 
-        assert_eq!(
-            code(fs.add_csr_req(&crypto, &pase(0))),
-            FailSafeErrorCode::OutOfSequence
-        );
+        // Each request has a key of its own
+        let again = CanonPkcSecretKey::new_from_ref(fs.add_csr_req(&crypto, &pase(0)).unwrap());
+        assert_ne!(again.access(), key.access());
+
         assert_eq!(
             code(fs.update_csr_req(&crypto, &pase(0))),
             FailSafeErrorCode::InvalidAuthentication
@@ -1610,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn update_csr_req_over_case_is_once_per_context() {
+    fn update_csr_req_over_case_is_repeatable() {
         let crypto = test_only_crypto();
 
         let mut fs = armed(&case(1));
@@ -1622,14 +1641,84 @@ mod tests {
         let key = CanonPkcSecretKey::new_from_ref(fs.update_csr_req(&crypto, &case(1)).unwrap());
         assert_ne!(key.access(), &[0u8; PKC_CANON_SECRET_KEY_LEN]);
 
+        let again = CanonPkcSecretKey::new_from_ref(fs.update_csr_req(&crypto, &case(1)).unwrap());
+        assert_ne!(again.access(), key.access());
+    }
+
+    /// `AddNOC` takes a NOC for the key of the last `CSRRequest` only, and ends
+    /// the time for further ones.
+    #[test]
+    fn add_noc_goes_with_the_last_csr_req() {
+        let crypto = test_only_crypto();
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed(&pase(0));
+        let mut buf = [0u8; 1024];
+
+        let rcac = mint_rcac(&crypto, 0xfab, 0x77);
+        let first = stage_root_and_csr(&crypto, &mut fs, &pase(0), &rcac);
+        let last = CanonPkcSecretKey::new_from_ref(fs.add_csr_req(&crypto, &pase(0)).unwrap());
+
+        let [stale, noc] = [&first, &last].map(|key| {
+            let pubkey = pubkey_of(&crypto, key.reference());
+            mint_noc_for_pubkey(&crypto, &rcac, true, pubkey.reference(), 0x1234)
+        });
+
+        let mut add_noc = |fs: &mut FailSafe, noc: &[u8]| {
+            fs.add_noc(
+                &crypto,
+                now(),
+                &mut fabrics,
+                &pase(0),
+                0xfff1,
+                None,
+                noc,
+                &TEST_IPK,
+                0x1a,
+                &mut buf,
+                || {},
+            )
+            .map(|fabric| CanonPkcSecretKey::new_from_ref(fabric.secret_key()))
+        };
+
+        assert_eq!(
+            code(add_noc(&mut fs, &stale)),
+            FailSafeErrorCode::InvalidPublicKey
+        );
+        assert_eq!(add_noc(&mut fs, &noc).unwrap().access(), last.access());
+
+        // The pending fabric has its key now
+        assert_eq!(
+            code(fs.add_csr_req(&crypto, &pase(1))),
+            FailSafeErrorCode::OutOfSequence
+        );
         assert_eq!(
             code(fs.update_csr_req(&crypto, &case(1))),
             FailSafeErrorCode::OutOfSequence
         );
-        assert_eq!(
-            code(fs.add_csr_req(&crypto, &case(1))),
-            FailSafeErrorCode::OutOfSequence
-        );
+    }
+
+    /// The kind of the last `CSRRequest` decides which NOC command can follow.
+    #[test]
+    fn the_last_csr_req_sets_the_kind() {
+        let crypto = test_only_crypto();
+        let mut fs = armed(&case(1));
+
+        let mut kind = |update| {
+            if update {
+                fs.update_csr_req(&crypto, &case(1)).unwrap();
+            } else {
+                fs.add_csr_req(&crypto, &case(1)).unwrap();
+            }
+
+            [NocFlags::ADD_CSR_REQ_RECVD, NocFlags::UPDATE_CSR_REQ_RECVD].map(|flag| {
+                fs.check_state(&case(1), flag, NocFlags::empty(), NocFlags::empty())
+                    .is_ok()
+            })
+        };
+
+        assert_eq!(kind(false), [true, false]);
+        assert_eq!(kind(true), [false, true]);
+        assert_eq!(kind(false), [true, false]);
     }
 
     #[test]

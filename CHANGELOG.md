@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * New: group messages with header privacy (the `P` flag of the Security Flags) are read. The Matter SDK and matter.js send every group message that way, so a node with the `groups` feature dropped all of them. `PlainHdr::set_privacy` asks for the header of an outgoing group message to be obfuscated; nothing sets it yet
 * Fix: a command or a write for a group reaches every member endpoint of the group. The statuses nobody is sent used to fill the message buffer, so a group of more than about 50 endpoints stopped in the middle with `NoSpace`
 * New: group tables of 8, 16, 32, 64, 100 and 128 endpoints per group, `max-group-endpoints-per-fabric-*`
+* Fix: the fail-safe rules for a node that already has a fabric
+  * Fix: `CSRRequest` is accepted again until `AddNOC` or `UpdateNOC`, and its new key replaces the pending one. It answered `CONSTRAINT_ERROR` from the second request on, so a commissioner could not retry
+  * Fix: `CSRRequest`, `AddTrustedRootCertificate`, `AddNOC`, `UpdateNOC` and the commands of Network Commissioning answer `FAILSAFE_REQUIRED` while the fail-safe is armed for another fabric, rather than `INVALID_FABRIC_INDEX` or `FAILURE`
+  * Fix: `ArmFailSafe` with 0 seconds answers `BusyWithOtherAdmin` when the fail-safe is armed for another fabric, rather than ending it
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
