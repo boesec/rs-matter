@@ -307,56 +307,17 @@ impl BuiltinMdns {
         let mut announcements = ANNOUNCEMENTS;
 
         loop {
-            {
-                let mut send_guard = send.lock().await;
-
-                let send_guard = &mut *send_guard;
-                let (send, services_new) = (&mut send_guard.0, &mut *send_guard.1);
-
-                load_services(node, services_new)?;
-
-                for service in &*services_cur {
-                    if !services_new.iter().any(|s| s == service) {
-                        trace!(
-                            "MdnsLocalService {:?} is no longer live and will be retired",
-                            service
-                        );
-
-                        broadcast_one(
-                            &mut *send,
-                            host,
-                            service,
-                            true,
-                            ipv4_interface,
-                            ipv6_interface,
-                            node,
-                            crypto,
-                        )
-                        .await?;
-                    }
-                }
-
-                for service in &*services_new {
-                    trace!("Announcing service {:?}", service);
-
-                    broadcast_one(
-                        &mut *send,
-                        host,
-                        service,
-                        false,
-                        ipv4_interface,
-                        ipv6_interface,
-                        node,
-                        crypto,
-                    )
-                    .await?;
-                }
-
-                services_cur.clear();
-                services_cur
-                    .extend_from_slice(services_new)
-                    .map_err(|_| Error::from(ErrorCode::ResourceExhausted))?;
-            }
+            announce(
+                send,
+                |services| &mut **services,
+                services_cur,
+                host,
+                ipv4_interface,
+                ipv6_interface,
+                node,
+                crypto,
+            )
+            .await?;
 
             announcements -= 1;
 
@@ -392,12 +353,13 @@ impl BuiltinMdns {
         loop {
             recv.wait_available().await?;
 
-            {
+            let (addr, deferred) = {
                 // NOTE: We only hold the Matter transport RX buffer for the
-                // duration of the `recv_from` + `services_new` snapshot +
-                // per-service response dispatch — the TX buffer is taken
-                // per-send by `respond_one` so the Matter IM responder can
-                // interleave with us. See the matching change in
+                // duration of the `recv_from` + per-service response
+                // dispatch, and nothing in there waits for a random delay:
+                // no Matter message is received meanwhile. The TX buffer is
+                // taken per-send by `respond_one` so the Matter IM responder
+                // can interleave with us. See the matching change in
                 // `broadcast_one` for why this matters (TC_IDM_1_2 flake).
                 let rx_buf = node.transport().rx_buffer();
                 let mut rx_buf = rx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
@@ -410,33 +372,38 @@ impl BuiltinMdns {
                     continue;
                 }
 
-                let mut send_guard = send.lock().await;
+                let deferred = respond_services(
+                    send,
+                    |services| &mut **services,
+                    addr,
+                    packet,
+                    true,
+                    host,
+                    ipv4_interface,
+                    ipv6_interface,
+                    node,
+                )
+                .await?;
 
-                let send_guard = &mut *send_guard;
-                let (send, services_new) = (&mut send_guard.0, &mut *send_guard.1);
+                (addr, deferred)
+            };
 
-                load_services(node, services_new)?;
+            if deferred {
+                let mut query = [0; DNS_SD_QUERY_LEN];
+                let query = delayed_dns_sd_query(&mut query, crypto).await?;
 
-                for service in &*services_new {
-                    trace!(
-                        "Considering mDNS query for service {:?} from {}",
-                        service,
-                        addr
-                    );
-
-                    respond_one(
-                        &mut *send,
-                        addr,
-                        packet,
-                        host,
-                        service,
-                        ipv4_interface,
-                        ipv6_interface,
-                        node,
-                        crypto,
-                    )
-                    .await?;
-                }
+                respond_services(
+                    send,
+                    |services| &mut **services,
+                    addr,
+                    query,
+                    false,
+                    host,
+                    ipv4_interface,
+                    ipv6_interface,
+                    node,
+                )
+                .await?;
             }
         }
     }
@@ -822,66 +789,24 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
         let mut announcements = ANNOUNCEMENTS;
 
         loop {
-            {
-                let mut send_guard = send.lock().await;
+            // An index, as zipped iterators would take more room in the
+            // future across the awaits below
+            for index in 0..N {
+                let Some(node) = nodes[index] else {
+                    continue;
+                };
 
-                let send_guard = &mut *send_guard;
-                let (send, services_new) = (&mut send_guard.0, &mut *send_guard.1);
-
-                // An index, as zipped iterators would take more room in the
-                // future across the awaits below
-                for index in 0..N {
-                    let Some(node) = nodes[index] else {
-                        continue;
-                    };
-
-                    let services_cur = &mut services_cur[index];
-                    let services_new = &mut services_new[index];
-
-                    load_services(node, services_new)?;
-
-                    for service in &*services_cur {
-                        if !services_new.iter().any(|s| s == service) {
-                            trace!(
-                                "MdnsLocalService {:?} is no longer live and will be retired",
-                                service
-                            );
-
-                            broadcast_one(
-                                &mut *send,
-                                host,
-                                service,
-                                true,
-                                ipv4_interface,
-                                ipv6_interface,
-                                node,
-                                crypto,
-                            )
-                            .await?;
-                        }
-                    }
-
-                    for service in &*services_new {
-                        trace!("Announcing service {:?}", service);
-
-                        broadcast_one(
-                            &mut *send,
-                            host,
-                            service,
-                            false,
-                            ipv4_interface,
-                            ipv6_interface,
-                            node,
-                            crypto,
-                        )
-                        .await?;
-                    }
-
-                    services_cur.clear();
-                    services_cur
-                        .extend_from_slice(services_new)
-                        .map_err(|_| Error::from(ErrorCode::ResourceExhausted))?;
-                }
+                announce(
+                    send,
+                    |services| &mut services[index],
+                    &mut services_cur[index],
+                    host,
+                    ipv4_interface,
+                    ipv6_interface,
+                    node,
+                    crypto,
+                )
+                .await?;
             }
 
             announcements -= 1;
@@ -938,7 +863,7 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
         loop {
             recv.wait_available().await?;
 
-            {
+            let (addr, deferred) = {
                 // The RX buffer is held as in `BuiltinMdns::respond`
                 let rx_buf = rx_node.transport().rx_buffer();
                 let mut rx_buf = rx_buf.get().await.ok_or(ErrorCode::ResourceExhausted)?;
@@ -951,10 +876,7 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
                     continue;
                 }
 
-                let mut send_guard = send.lock().await;
-
-                let send_guard = &mut *send_guard;
-                let (send, services_new) = (&mut send_guard.0, &mut *send_guard.1);
+                let mut deferred = false;
 
                 // An index, as in `broadcast`
                 for index in 0..N {
@@ -962,30 +884,44 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
                         continue;
                     };
 
-                    let services_new = &mut services_new[index];
+                    deferred |= respond_services(
+                        send,
+                        |services| &mut services[index],
+                        addr,
+                        packet,
+                        true,
+                        host,
+                        ipv4_interface,
+                        ipv6_interface,
+                        node,
+                    )
+                    .await?;
+                }
 
-                    load_services(node, services_new)?;
+                (addr, deferred)
+            };
 
-                    for service in &*services_new {
-                        trace!(
-                            "Considering mDNS query for service {:?} from {}",
-                            service,
-                            addr
-                        );
+            if deferred {
+                let mut query = [0; DNS_SD_QUERY_LEN];
+                let query = delayed_dns_sd_query(&mut query, crypto).await?;
 
-                        respond_one(
-                            &mut *send,
-                            addr,
-                            packet,
-                            host,
-                            service,
-                            ipv4_interface,
-                            ipv6_interface,
-                            node,
-                            crypto,
-                        )
-                        .await?;
-                    }
+                for index in 0..N {
+                    let Some(node) = nodes[index] else {
+                        continue;
+                    };
+
+                    respond_services(
+                        send,
+                        |services| &mut services[index],
+                        addr,
+                        query,
+                        false,
+                        host,
+                        ipv4_interface,
+                        ipv6_interface,
+                        node,
+                    )
+                    .await?;
                 }
             }
         }
@@ -1091,9 +1027,97 @@ fn load_services(node: &dyn TransportHost, services: &mut Services) -> Result<()
     })
 }
 
+/// Announce the live services of `node`, and retire those in `services_cur`,
+/// the ones last announced, which are no longer live.
+///
+/// `send` is locked for each packet, and not while a packet waits for its random
+/// delay: the responder waits for the same lock with the RX buffer in its hands.
+/// `services_new` gives the place for the live services of the node, which is
+/// not kept across packets either.
 #[allow(clippy::too_many_arguments)]
-async fn broadcast_one<S, C>(
-    send: &mut S,
+async fn announce<S, T, F, C>(
+    send: &IfMutex<(S, T)>,
+    services_new: F,
+    services_cur: &mut Services,
+    host: &Host<'_>,
+    ipv4_interface: Option<Ipv4Addr>,
+    ipv6_interface: Option<u32>,
+    node: &dyn TransportHost,
+    crypto: &C,
+) -> Result<(), Error>
+where
+    S: NetworkSend,
+    F: Fn(&mut T) -> &mut Services,
+    C: Crypto,
+{
+    loop {
+        let retired = {
+            let mut send_guard = send.lock().await;
+            let services_new = services_new(&mut send_guard.1);
+
+            load_services(node, services_new)?;
+
+            let retired = services_cur
+                .iter()
+                .position(|service| !services_new.iter().any(|s| s == service));
+
+            if retired.is_none() {
+                services_cur.clear();
+                services_cur
+                    .extend_from_slice(services_new)
+                    .map_err(|_| Error::from(ErrorCode::ResourceExhausted))?;
+            }
+
+            retired
+        };
+
+        let Some(retired) = retired else {
+            break;
+        };
+
+        trace!(
+            "MdnsLocalService {:?} is no longer live and will be retired",
+            services_cur[retired]
+        );
+
+        broadcast_one(
+            send,
+            host,
+            &services_cur[retired],
+            true,
+            ipv4_interface,
+            ipv6_interface,
+            node,
+            crypto,
+        )
+        .await?;
+
+        // Only now, so that it is retired by the next run if this one is dropped
+        services_cur.swap_remove(retired);
+    }
+
+    for service in &*services_cur {
+        trace!("Announcing service {:?}", service);
+
+        broadcast_one(
+            send,
+            host,
+            service,
+            false,
+            ipv4_interface,
+            ipv6_interface,
+            node,
+            crypto,
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn broadcast_one<S, T, C>(
+    send: &IfMutex<(S, T)>,
     host: &Host<'_>,
     service: &MatterLocalService,
     service_remove: bool,
@@ -1122,6 +1146,9 @@ where
         }),
     ) {
         rand_delay(crypto)?.await;
+
+        let mut send_guard = send.lock().await;
+        let send = &mut send_guard.0;
 
         // Acquire the Matter transport TX buffer *per send-target*
         // rather than across the whole broadcast iteration. Holding
@@ -1181,21 +1208,98 @@ fn deposit(
     is_response
 }
 
+/// The room for the query of [`delayed_dns_sd_query`].
+const DNS_SD_QUERY_LEN: usize = 48;
+
+/// Wait for the random delay of the answers which [`respond_one`] deferred, and
+/// return the query to answer with them. It is composed anew, so that the one
+/// received need not be kept for that time.
+async fn delayed_dns_sd_query<'b, C: Crypto>(
+    buf: &'b mut [u8; DNS_SD_QUERY_LEN],
+    crypto: &C,
+) -> Result<&'b [u8], Error> {
+    rand_delay(crypto)?.await;
+
+    let name = NameSlice::new(["_services", "_dns-sd", "_udp", "local"]);
+    let len = build_browse_query(name, buf)?;
+
+    Ok(&buf[..len])
+}
+
+/// Answer `query` for each of the live services of `node`, and return whether an
+/// answer was deferred; see [`respond_one`].
+///
+/// `services` gives the place for the live services of the node.
 #[allow(clippy::too_many_arguments)]
-async fn respond_one<S, C>(
+async fn respond_services<S, T, F>(
+    send: &IfMutex<(S, T)>,
+    services: F,
+    addr: Address,
+    query: &[u8],
+    defer: bool,
+    host: &Host<'_>,
+    ipv4_interface: Option<Ipv4Addr>,
+    ipv6_interface: Option<u32>,
+    node: &dyn TransportHost,
+) -> Result<bool, Error>
+where
+    S: NetworkSend,
+    F: Fn(&mut T) -> &mut Services,
+{
+    let mut send_guard = send.lock().await;
+
+    let send_guard = &mut *send_guard;
+    let (send, services) = (&mut send_guard.0, services(&mut send_guard.1));
+
+    load_services(node, services)?;
+
+    let mut deferred = false;
+
+    for service in &*services {
+        trace!(
+            "Considering mDNS query for service {:?} from {}",
+            service,
+            addr
+        );
+
+        deferred |= respond_one(
+            &mut *send,
+            addr,
+            query,
+            defer,
+            host,
+            service,
+            ipv4_interface,
+            ipv6_interface,
+            node,
+        )
+        .await?;
+    }
+
+    Ok(deferred)
+}
+
+/// Answer `query` for `service`.
+///
+/// Does not wait for the random delay of an answer that needs one, as it holds
+/// the TX buffer, and its caller may hold the RX buffer. With `defer`, such an
+/// answer is not sent, and `true` is returned: the caller asks again after the
+/// delay. A query with more questions than the one for the types of all services,
+/// the only one whose answers need the delay, is answered at once.
+#[allow(clippy::too_many_arguments)]
+async fn respond_one<S>(
     send: &mut S,
     addr: Address,
     query: &[u8],
+    defer: bool,
     host: &Host<'_>,
     service: &MatterLocalService,
     ipv4_interface: Option<Ipv4Addr>,
     ipv6_interface: Option<u32>,
     node: &dyn TransportHost,
-    crypto: &C,
-) -> Result<(), Error>
+) -> Result<bool, Error>
 where
     S: NetworkSend,
-    C: Crypto,
 {
     // Acquire the Matter transport TX buffer only for the
     // duration of this one response so as not to starve the Matter
@@ -1217,20 +1321,23 @@ where
         Ok(r) => r,
         Err(err) => {
             warn!("mDNS protocol error {} while replying to {}", err, addr);
-            return Ok(());
+            return Ok(false);
         }
     };
 
     if len == 0 || matches!(mode, RespondMode::Skip) {
-        return Ok(());
+        return Ok(false);
     }
 
     let reply_addr = match mode {
-        RespondMode::Skip => return Ok(()),
+        RespondMode::Skip => return Ok(false),
         RespondMode::Unicast => Some(src_addr),
         RespondMode::Multicast { delay } => {
-            if delay {
-                rand_delay(crypto)?.await;
+            let only_question = Message::from_octets(query)
+                .is_ok_and(|message| message.header_counts().qdcount() == 1);
+
+            if delay && defer && only_question {
+                return Ok(true);
             }
 
             let ipv4 = matches!(src_addr.ip().to_canonical(), IpAddr::V4(_));
@@ -1263,7 +1370,7 @@ where
         );
     }
 
-    Ok(())
+    Ok(false)
 }
 
 /// The mDNS multicast send targets for the configured interfaces.
@@ -1304,9 +1411,11 @@ fn rand_delay<C: Crypto>(crypto: &C) -> Result<Timer, Error> {
 mod tests {
     extern crate std;
 
+    use core::future::poll_fn;
     use core::pin::pin;
+    use core::task::Poll;
 
-    use domain::base::Message;
+    use domain::base::{Message, Rtype};
 
     use std::boxed::Box;
     use std::collections::VecDeque;
@@ -1323,12 +1432,16 @@ mod tests {
     };
     use crate::session::Sessions;
     use crate::utils::futures::{block_on, select, select3, Either, Either3};
+    use crate::utils::storage::pooled::Buffers;
     use crate::utils::sync::blocking::Mutex;
     use crate::utils::sync::Notification;
     use crate::utils::timers::{with_timeout, Duration, Timer};
     use crate::{Transport, TransportHost};
 
-    use super::{parse_into_answer, Host, SharedBuiltinMdns};
+    use super::{
+        build_browse_query, build_resolve_query, parse_into_answer, BuiltinMdns, Host, NameSlice,
+        SharedBuiltinMdns,
+    };
 
     const HOST_IPV4: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
 
@@ -1340,6 +1453,8 @@ mod tests {
         port: u16,
         /// Whether the node publishes its service
         live: Mutex<bool>,
+        /// The ids of the services published next to it
+        more: Mutex<Vec<u64>>,
         #[cfg(feature = "groups")]
         groupcast_testing: crate::groupcast::TestingBridge,
     }
@@ -1352,6 +1467,7 @@ mod tests {
                 id,
                 port,
                 live: Mutex::new(true),
+                more: Mutex::new(Vec::new()),
                 #[cfg(feature = "groups")]
                 groupcast_testing: crate::groupcast::TestingBridge::new(),
             }
@@ -1376,11 +1492,15 @@ mod tests {
                 return Ok(());
             }
 
-            f(MatterLocalService::Commissionable {
-                id: self.id,
-                discriminator: 3840,
-                enhanced: false,
-            })
+            for id in core::iter::once(self.id).chain(self.more.lock(|more| more.clone())) {
+                f(MatterLocalService::Commissionable {
+                    id,
+                    discriminator: 3840,
+                    enhanced: false,
+                })?;
+            }
+
+            Ok(())
         }
 
         fn dev_det(&self) -> &BasicInfoConfig<'static> {
@@ -1416,6 +1536,31 @@ mod tests {
                 sent: Mutex::new(Vec::new()),
                 available: Notification::new(),
             }
+        }
+
+        /// Let another host send `packet`
+        fn receive(&self, packet: &[u8]) {
+            self.queue.lock(|queue| queue.push_back(packet.to_vec()));
+            self.available.notify();
+        }
+
+        /// Wait until the responder has taken all packets off the socket.
+        ///
+        /// It is polled in the same task, before the test, so this is noticed in
+        /// the very poll in which it takes the last one, and needs no waker.
+        async fn wait_taken(&self) {
+            poll_fn(|_| {
+                if self.queue.lock(|queue| queue.is_empty()) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        fn sent_count(&self) -> usize {
+            self.sent.lock(|sent| sent.len())
         }
     }
 
@@ -1638,6 +1783,207 @@ mod tests {
                 Either::Second(()) => (),
             }
         });
+    }
+
+    /// A query received during an announcement does not keep the RX buffer until
+    /// the announcement is over: no Matter message would be received meanwhile.
+    #[test]
+    fn a_query_during_an_announcement_frees_the_rx_buffer() {
+        async fn test(net: &Loopback, node: &TestNode) {
+            net.receive(&googlecast_query());
+            net.wait_taken().await;
+
+            let rx_buf = node.transport().rx_buffer();
+            let _rx = rx_buf.get().await.unwrap();
+
+            // Three services over IPv4 and IPv6, each after 20 ms at least
+            let sent = net.sent_count();
+            assert!(sent < 6, "The RX buffer was held for {sent} packets");
+        }
+
+        with_responder(test);
+        with_shared_responder(test);
+    }
+
+    /// The answer that waits for a random delay holds neither the RX nor the TX
+    /// buffer meanwhile, and is sent after it.
+    #[test]
+    fn a_delayed_answer_holds_no_buffer() {
+        async fn test(net: &Loopback, node: &TestNode) {
+            wait_sent(net, |sent| sent.len() >= 12).await;
+            net.wait_taken().await;
+
+            net.receive(&dns_sd_query());
+            net.wait_taken().await;
+
+            {
+                let rx_buf = node.transport().rx_buffer();
+                let _rx = rx_buf.get().await.unwrap();
+                let tx_buf = node.transport().tx_buffer();
+                let _tx = tx_buf.get().await.unwrap();
+
+                assert_eq!(net.sent_count(), 12, "The buffers were held for the delay");
+            }
+
+            wait_sent(net, |sent| sent.len() >= 15).await;
+
+            net.sent.lock(|sent| {
+                for answer in &sent[12..] {
+                    assert_eq!(port(answer), Some(5540));
+                }
+            });
+        }
+
+        with_responder(test);
+        with_shared_responder(test);
+    }
+
+    /// A query with more than the question whose answer waits for a random delay
+    /// has all its questions answered.
+    #[test]
+    fn a_query_with_several_questions_is_answered() {
+        async fn test(net: &Loopback, node: &TestNode) {
+            wait_sent(net, |sent| sent.len() >= 12).await;
+            net.wait_taken().await;
+
+            // The question for the types of all services, and the one of a resolve
+            let mut query = dns_sd_query();
+            let label = std::format!("{:016X}", node.id);
+            let name = NameSlice::new([label.as_str(), "_matterc", "_udp", "local"]);
+            let mut buf = [0; 128];
+            let len = build_resolve_query(&name, &mut buf).unwrap();
+            query[5] = 2;
+            query.extend_from_slice(&buf[12..len]);
+
+            net.receive(&query);
+
+            wait_sent(net, |sent| sent.len() >= 15).await;
+
+            let instances = net.sent.lock(|sent| {
+                let answer = parse_into_answer(&sent[12], None).unwrap().unwrap();
+
+                // The SRV record is in the answer section only for the second question
+                let message = Message::from_octets(sent[12].as_slice()).unwrap();
+                let srv = message
+                    .answer()
+                    .unwrap()
+                    .flatten()
+                    .any(|record| record.rtype() == Rtype::SRV);
+
+                (answer.port, srv)
+            });
+
+            assert_eq!(instances, (Some(5540), true));
+        }
+
+        with_responder(test);
+        with_shared_responder(test);
+    }
+
+    /// All services that a node removes at a time are retired, and only what is
+    /// left is announced from then on.
+    #[test]
+    fn several_removed_services_are_retired() {
+        async fn test(net: &Loopback, node: &TestNode) {
+            wait_sent(net, |sent| sent.len() >= 12).await;
+
+            node.more.lock(|more| more.clear());
+            node.transport().notify_mdns_changed();
+
+            // Two retired and one announced, over IPv4 and IPv6, and announced again
+            wait_sent(net, |sent| sent.len() >= 12 + 4 + 2 + 2).await;
+
+            net.sent.lock(|sent| {
+                let retired = sent.iter().map(|packet| retires(packet));
+
+                assert!(
+                    retired.eq((0..sent.len()).map(|index| (12..16).contains(&index))),
+                    "Not only the two services were retired, or not right away"
+                );
+            });
+        }
+
+        with_responder(test);
+        with_shared_responder(test);
+    }
+
+    const HOST: Host<'static> = Host {
+        hostname: "TESTHOST",
+        ip: HOST_IPV4,
+        ipv6: &[],
+    };
+
+    /// A node with three services
+    fn node_with_three_services() -> TestNode {
+        let node = TestNode::new(1, 5540);
+        node.more.lock(|more| more.extend([2, 3]));
+
+        node
+    }
+
+    /// Run `test` with a node on a responder of its own, over IPv4 and IPv6
+    fn with_responder(test: impl AsyncFnOnce(&Loopback, &TestNode)) {
+        let node = node_with_three_services();
+        let net = Loopback::new();
+        let mut mdns = BuiltinMdns::new();
+
+        block_on(async {
+            let run = pin!(mdns.run(
+                &net,
+                &net,
+                &HOST,
+                Some(HOST_IPV4),
+                Some(1),
+                &node,
+                test_only_crypto(),
+            ));
+
+            match select(run, pin!(test(&net, &node))).await {
+                Either::First(result) => panic!("The responder quit: {result:?}"),
+                Either::Second(()) => (),
+            }
+        });
+    }
+
+    /// Run `test` as [`with_responder`], on a responder for several nodes
+    fn with_shared_responder(test: impl AsyncFnOnce(&Loopback, &TestNode)) {
+        let node = node_with_three_services();
+        let net = Loopback::new();
+        let mdns = SharedBuiltinMdns::<2>::new();
+
+        block_on(async {
+            let run = pin!(mdns.run(
+                &net,
+                &net,
+                &HOST,
+                Some(HOST_IPV4),
+                Some(1),
+                &node,
+                test_only_crypto(),
+            ));
+
+            match select(run, pin!(test(&net, &node))).await {
+                Either::First(result) => panic!("The responder quit: {result:?}"),
+                Either::Second(()) => (),
+            }
+        });
+    }
+
+    /// A query for something which is not here
+    fn googlecast_query() -> Vec<u8> {
+        browse_query(["_googlecast", "_tcp", "local"])
+    }
+
+    /// The query for the types of all services, whose answers need a random delay
+    fn dns_sd_query() -> Vec<u8> {
+        browse_query(["_services", "_dns-sd", "_udp", "local"])
+    }
+
+    fn browse_query<const N: usize>(name: [&str; N]) -> Vec<u8> {
+        let mut buf = [0; 128];
+        let len = build_browse_query(NameSlice::new(name), &mut buf).unwrap();
+
+        buf[..len].to_vec()
     }
 
     /// Assert that node `from` resolves node `to` within 5 s
