@@ -879,6 +879,21 @@ impl<'a> CertRef<'a> {
         CertVerifier::new(self, crypto, utc_time)
     }
 
+    /// Verify a root certificate by itself: its self-signature and the usage it is
+    /// issued for, but not its validity period.
+    ///
+    /// For the installation of a root. By definition it is valid at that time, so its
+    /// validity period would only tell that the clock of its issuer differs from ours.
+    /// The period counts once a chain that ends in the root is verified, with
+    /// [`Self::verify_chain_start`].
+    pub fn verify_new_root<C: Crypto>(&self, crypto: C, buf: &mut [u8]) -> Result<(), CertError> {
+        // The time is not looked at
+        let verifier = CertVerifier::new(self, crypto, UtcTime::LastKnown(0));
+
+        verifier.verify_issuer(self, buf)?;
+        verifier.verify_usage()
+    }
+
     fn encode(&self, w: &mut dyn CertConsumer) -> Result<(), CertError> {
         w.start_seq("")?;
 
@@ -1167,35 +1182,31 @@ impl<'a, C: Crypto> CertVerifier<'a, C> {
         Ok(())
     }
 
-    pub fn add_cert<'p>(
-        self,
-        parent: &'p CertRef<'p>,
-        buf: &mut [u8],
-    ) -> Result<CertVerifier<'p, C>, CertError>
-    where
-        'a: 'p,
-    {
+    /// Check that `parent` issued `self.cert`: the key IDs match, and so does the signature
+    fn verify_issuer(&self, parent: &CertRef<'_>, buf: &mut [u8]) -> Result<(), CertError> {
         if !self.cert.is_authority(parent)? {
             Err(CertErrorCode::WrongIssuer)?;
         }
 
-        {
-            let len = self.cert.as_asn1(buf)?;
-            let asn1 = &buf[..len];
+        let len = self.cert.as_asn1(buf)?;
+        let asn1 = &buf[..len];
 
-            let result = self
-                .crypto
-                .pub_key(parent.pubkey()?.try_into()?)?
-                .verify(asn1, self.cert.signature()?.try_into()?)?;
+        let result = self
+            .crypto
+            .pub_key(parent.pubkey()?.try_into()?)?
+            .verify(asn1, self.cert.signature()?.try_into()?)?;
 
-            if !result {
-                Err(CertErrorCode::InvalidSignature)?;
-            }
+        if !result {
+            Err(CertErrorCode::InvalidSignature)?;
         }
 
-        // Validity-period check against the Last-Known-Good UTC Time
-        // (Matter Core spec). `NotBefore` / `NotAfter` are u32
-        // Matter-epoch seconds; `NotAfter = 0` means unconstrained.
+        Ok(())
+    }
+
+    /// Validity-period check against the Last-Known-Good UTC Time
+    /// (Matter Core spec). `NotBefore` / `NotAfter` are u32
+    /// Matter-epoch seconds; `NotAfter = 0` means unconstrained.
+    fn verify_validity_period(&self) -> Result<(), CertError> {
         let not_before = self.cert.not_before()? as u64;
         let not_after = self.cert.not_after()?;
 
@@ -1213,6 +1224,20 @@ impl<'a, C: Crypto> CertVerifier<'a, C> {
                 Err(CertErrorCode::OutsideValidityPeriod)?;
             }
         }
+
+        Ok(())
+    }
+
+    pub fn add_cert<'p>(
+        self,
+        parent: &'p CertRef<'p>,
+        buf: &mut [u8],
+    ) -> Result<CertVerifier<'p, C>, CertError>
+    where
+        'a: 'p,
+    {
+        self.verify_issuer(parent, buf)?;
+        self.verify_validity_period()?;
 
         // Matter spec usage checks (BasicConstraints / KeyUsage /
         // ExtendedKeyUsage / pathLenConstraint / cert type)
@@ -1420,6 +1445,48 @@ mod tests {
                     .map_err(|e| e.code())
             );
         }
+    }
+
+    /// Outside its validity period, a root can be installed, but no chain ends in it.
+    #[test]
+    fn test_verify_new_root() {
+        let mut buf = [0; 1000];
+        let root = CertRef::new(TLVElement::new(RCA1_SUCCESS));
+
+        unwrap!(root.verify_new_root(test_only_crypto(), &mut buf));
+
+        let not_before = unwrap!(root.not_before()) as u64;
+        let not_after = unwrap!(root.not_after()) as u64;
+        assert!(not_after > 0);
+
+        for secs in [not_before - 1, not_after + 1] {
+            let time = UtcTime::Reliable(secs * 1_000_000);
+            assert_eq!(
+                Err(CertErrorCode::OutsideValidityPeriod),
+                root.verify_chain_start(test_only_crypto(), time)
+                    .finalise(&mut buf)
+                    .map_err(|e| e.code())
+            );
+        }
+
+        // The signature and the usage are checked. The last byte is the end of the
+        // structure, and the signature is right before it.
+        let mut tampered: Vec<u8, 400> = unwrap!(Vec::from_slice(RCA1_SUCCESS));
+        let last = tampered.len() - 2;
+        tampered[last] ^= 1;
+        assert_eq!(
+            Err(CertErrorCode::InvalidSignature),
+            CertRef::new(TLVElement::new(&tampered))
+                .verify_new_root(test_only_crypto(), &mut buf)
+                .map_err(|e| e.code())
+        );
+
+        let icac = CertRef::new(TLVElement::new(ICAC1_SUCCESS));
+        assert_eq!(
+            Err(CertErrorCode::WrongIssuer),
+            icac.verify_new_root(test_only_crypto(), &mut buf)
+                .map_err(|e| e.code())
+        );
     }
 
     #[test]

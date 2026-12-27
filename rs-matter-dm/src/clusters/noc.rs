@@ -745,7 +745,6 @@ impl ClusterHandler for NocHandler<'_> {
 
             Ok(state.failsafe.add_trusted_root_cert(
                 ctx.crypto(),
-                state.rtc.utc_time(),
                 sess.get_session_mode(),
                 request.root_ca_certificate()?.0,
                 &mut buf,

@@ -594,7 +594,6 @@ impl FailSafe {
     pub fn add_trusted_root_cert<C: Crypto>(
         &mut self,
         crypto: C,
-        time: UtcTime,
         session_mode: &SessionMode,
         root_ca: &[u8],
         buf: &mut [u8],
@@ -612,11 +611,15 @@ impl FailSafe {
         // surface as `INVALID_COMMAND` per Matter Core spec
         // (`AddTrustedRootCertificate`), not as the generic `Failure` we'd
         // otherwise get from the `CertError`.
+        //
+        // Its validity period is not looked at here, as in CHIP's
+        // `ValidateChipRCAC`: it is valid at its installation by definition,
+        // and the clock of the commissioner that has just made it can be ahead
+        // of ours. `AddNOC` and CASE check it as part of the chain.
         {
             let root_ref = CertRef::new(TLVElement::new(root_ca));
             root_ref
-                .verify_chain_start(&crypto, time)
-                .finalise(buf)
+                .verify_new_root(&crypto, buf)
                 .map_err(|_| FailSafeErrorCode::InvalidRootCert)?;
 
             // Matter spec extra: an RCAC SHALL NOT carry a
@@ -1141,7 +1144,7 @@ mod tests {
         rcac: &TestRcac,
     ) -> CanonPkcSecretKey {
         let mut buf = [0u8; 1024];
-        fs.add_trusted_root_cert(crypto, now(), session_mode, &rcac.cert, &mut buf)
+        fs.add_trusted_root_cert(crypto, session_mode, &rcac.cert, &mut buf)
             .unwrap();
 
         CanonPkcSecretKey::new_from_ref(fs.add_csr_req(crypto, session_mode).unwrap())
@@ -1517,7 +1520,7 @@ mod tests {
         // Not armed
         let mut fs = FailSafe::new();
         assert_eq!(
-            code(fs.add_trusted_root_cert(&crypto, now(), &pase(0), &rcac.cert, &mut buf)),
+            code(fs.add_trusted_root_cert(&crypto, &pase(0), &rcac.cert, &mut buf)),
             FailSafeErrorCode::FailSafeRequired
         );
 
@@ -1525,29 +1528,29 @@ mod tests {
 
         // Wrong session
         assert_eq!(
-            code(fs.add_trusted_root_cert(&crypto, now(), &case(1), &rcac.cert, &mut buf)),
+            code(fs.add_trusted_root_cert(&crypto, &case(1), &rcac.cert, &mut buf)),
             FailSafeErrorCode::ArmedForOtherFabric
         );
 
         // Garbage and non-self-signed certs are INVALID_COMMAND
         assert_eq!(
-            code(fs.add_trusted_root_cert(&crypto, now(), &pase(0), &[1, 2, 3], &mut buf)),
+            code(fs.add_trusted_root_cert(&crypto, &pase(0), &[1, 2, 3], &mut buf)),
             FailSafeErrorCode::InvalidRootCert
         );
         let icac = mint_icac(&crypto, &rcac);
         assert_eq!(
-            code(fs.add_trusted_root_cert(&crypto, now(), &pase(0), &icac.cert, &mut buf)),
+            code(fs.add_trusted_root_cert(&crypto, &pase(0), &icac.cert, &mut buf)),
             FailSafeErrorCode::InvalidRootCert
         );
         assert!(fs.pending_root_ca().is_none());
 
-        fs.add_trusted_root_cert(&crypto, now(), &pase(0), &rcac.cert, &mut buf)
+        fs.add_trusted_root_cert(&crypto, &pase(0), &rcac.cert, &mut buf)
             .unwrap();
         assert_eq!(fs.pending_root_ca(), Some(rcac.cert.as_slice()));
 
         // Only once per fail-safe context
         assert_eq!(
-            code(fs.add_trusted_root_cert(&crypto, now(), &pase(0), &rcac.cert, &mut buf)),
+            code(fs.add_trusted_root_cert(&crypto, &pase(0), &rcac.cert, &mut buf)),
             FailSafeErrorCode::OutOfSequence
         );
         assert_eq!(fs.pending_root_ca(), Some(rcac.cert.as_slice()));
@@ -1562,13 +1565,13 @@ mod tests {
         // An unbound root is dropped, the fail-safe stays armed, and a second
         // root is still refused
         let mut fs = armed(&pase(0));
-        fs.add_trusted_root_cert(&crypto, now(), &pase(0), &rcac.cert, &mut buf)
+        fs.add_trusted_root_cert(&crypto, &pase(0), &rcac.cert, &mut buf)
             .unwrap();
         fs.drop_pending_root_ca();
         assert!(fs.pending_root_ca().is_none());
         assert!(fs.is_armed());
         assert_eq!(
-            code(fs.add_trusted_root_cert(&crypto, now(), &pase(0), &rcac.cert, &mut buf)),
+            code(fs.add_trusted_root_cert(&crypto, &pase(0), &rcac.cert, &mut buf)),
             FailSafeErrorCode::OutOfSequence
         );
 
@@ -1642,7 +1645,7 @@ mod tests {
 
         // AddNOC on an armed context that has seen no CSR at all
         let mut fs = armed(&pase(0));
-        fs.add_trusted_root_cert(&crypto, now(), &pase(0), &rcac.cert, &mut buf)
+        fs.add_trusted_root_cert(&crypto, &pase(0), &rcac.cert, &mut buf)
             .unwrap();
         assert_eq!(
             code(fs.add_noc(
@@ -1749,7 +1752,7 @@ mod tests {
         );
 
         // A trusted root staged in an UpdateNOC context blocks UpdateNOC
-        fs.add_trusted_root_cert(&crypto, now(), &case(1), &rcac.cert, &mut buf)
+        fs.add_trusted_root_cert(&crypto, &case(1), &rcac.cert, &mut buf)
             .unwrap();
         assert_eq!(
             code(fs.update_noc(
