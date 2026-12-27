@@ -28,9 +28,12 @@ use crate::context::{InvokeContextInstance, ReadContextInstance, WriteContextIns
 use crate::dm::{
     AsyncHandler, AttrDetails, CmdDetails, HandlerContext, InvokeReplyInstance, ReadReplyInstance,
 };
-use crate::encoding::{AttrResp, AttrStatus, CmdResp, CmdStatus, ImStatusCode, ImStatusErrorCode};
+use crate::encoding::{
+    AttrResp, AttrStatus, ClusterId, CmdId, CmdResp, CmdStatus, ImStatusCode, ImStatusErrorCode,
+    Status,
+};
 use crate::error::{Error, ErrorCode};
-use crate::tlv::{TLVElement, TLVWrite, TagType, ToTLV};
+use crate::tlv::{FromTLV, TLVElement, TLVWrite, TagType, ToTLV};
 use crate::transport::exchange::Exchange;
 use crate::utils::storage::WriteBuf;
 
@@ -236,11 +239,19 @@ where
                         if pos == tw.get_tail() {
                             (Ok(cmd.status(ImStatusCode::Success)), true)
                         } else {
+                            log_refused_response(cmd, &tw.as_slice()[pos - tw.get_start()..]);
+
                             (Ok(None), true)
                         }
                     }
                     Err(err) if err.code() != ErrorCode::NoSpace => {
                         let status = path_status("Invoking a command", &err);
+
+                        log_refused(
+                            cmd.cluster_id,
+                            cmd.cmd_id,
+                            &Status::new(status.into(), cmd.cluster_status()),
+                        );
 
                         tw.rewind_to(pos);
 
@@ -251,6 +262,11 @@ where
             }
             Err(status) => {
                 debug!("Command answered with {:?}", status);
+
+                if let (Some(cluster), Some(cmd)) = (status.path.cluster, status.path.cmd) {
+                    log_refused(cluster, cmd, &status.status);
+                }
+
                 (Ok(Some(status.clone())), false)
             }
         };
@@ -286,6 +302,59 @@ where
             // TODO: Use the `DmError` of the handler itself in the `im` step, rather
             // than turn it back into the legacy `Error`
             .map_err(Into::into)
+    }
+}
+
+/// Return whether `cluster` is one that a commissioner sets the node up with.
+fn is_commissioning_cluster(cluster: ClusterId) -> bool {
+    /// General Commissioning
+    const GEN_COMM: ClusterId = 0x0030;
+    /// Network Commissioning
+    const NET_COMM: ClusterId = 0x0031;
+    /// Administrator Commissioning
+    const ADM_COMM: ClusterId = 0x003c;
+    /// Operational Credentials
+    const NOC: ClusterId = 0x003e;
+
+    matches!(cluster, GEN_COMM | NET_COMM | ADM_COMM | NOC)
+}
+
+/// Log a refused command of a commissioning cluster.
+///
+/// A refusal is an ordinary answer, but here it ends the attempt of a commissioner
+/// to add the node, which often does not say why. The log says what it was refused, and
+/// nothing of the command's payload, as that may hold credentials.
+fn log_refused(cluster: ClusterId, cmd: CmdId, status: &Status) {
+    if is_commissioning_cluster(cluster) {
+        info!(
+            "Command 0x{:02x} of cluster 0x{:04x} refused: {:?}",
+            cmd, cluster, status
+        );
+    }
+}
+
+/// Like [`log_refused`], for a command that is refused in its `response`: the
+/// commissioning clusters have their status codes in the first field of it.
+fn log_refused_response(cmd: &CmdDetails, response: &[u8]) {
+    if !is_commissioning_cluster(cmd.cluster_id) {
+        return;
+    }
+
+    // The responses without a status code have an octet string there
+    let code = match CmdResp::from_tlv(&TLVElement::new(response)) {
+        Ok(CmdResp::Cmd(resp)) => resp
+            .data
+            .structure()
+            .and_then(|data| data.find_ctx(0))
+            .and_then(|code| code.u8()),
+        _ => return,
+    };
+
+    if let Ok(code @ 1..) = code {
+        info!(
+            "Command 0x{:02x} of cluster 0x{:04x} refused: status code {} of the cluster",
+            cmd.cmd_id, cmd.cluster_id, code
+        );
     }
 }
 
