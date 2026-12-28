@@ -341,8 +341,9 @@ impl<'a> GroupcastHandler<'a> {
 
         ctx.transaction_id().with_state(self.matter, |state| {
             if !state.failsafe.is_armed_for(fab_idx.get()) {
-                let fabric = state.fabrics.fabric(fab_idx)?;
-                persist.store(fabric)?;
+                // A change the fabric has no room for in its record is
+                // refused (`RESOURCE_EXHAUSTED`) and taken back
+                persist.store_changed(state.fabrics, fab_idx)?;
             }
 
             Ok::<_, Error>(())

@@ -345,6 +345,11 @@ if-addrs = { workspace = true }
 name = "mcsp"
 required-features = ["async-io", "groups", "max-group-keys-per-fabric-2", "max-groups-per-fabric-4"]
 
+# As for `mcsp`: the groups of the test need a group key set and a key map.
+[[test]]
+name = "fabric_record"
+required-features = ["groups", "max-group-keys-per-fabric-2", "max-groups-per-fabric-4"]
+
 # Checks that the futures of a node are `Send`, which they are only with `send-sync`.
 [[test]]
 name = "send_sync"

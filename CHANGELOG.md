@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* Fix: a change that makes a fabric grow beyond what can be stored is refused with `RESOURCE_EXHAUSTED` and taken back. A fabric is stored as one record through the `kv-blob-store-*` buffer; a record that did not fit was logged and ignored, so `AddGroup`, `KeySetWrite`, the Groupcast commands, `SetVIDVerificationStatement` and writes of `GroupKeyMap` and `ACL` answered with success for what was gone after the next restart
+  * New: `FabricPersist::store_changed`, `Fabrics::reload`, `Persist::store_tlv_fitting` and `Persist::kv`; `MemKv::with_buf_len` and `MemKvBlobStore::get` for tests
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)
