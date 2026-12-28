@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * Breaking: `Spake2P::complete_prover` returns `Error` rather than `SCStatusCodes`
 * Fix: a change that makes a fabric grow beyond what can be stored is refused with `RESOURCE_EXHAUSTED` and taken back. A fabric is stored as one record through the `kv-blob-store-*` buffer; a record that did not fit was logged and ignored, so `AddGroup`, `KeySetWrite`, `UpdateFabricLabel`, the Groupcast commands, `SetVIDVerificationStatement` and writes of `GroupKeyMap` and `ACL` answered with success for what was gone after the next restart
   * New: `FabricPersist::store_changed`, `Fabrics::reload`, `Persist::store_tlv_fitting` and `Persist::kv`; `MemKv::with_buf_len` and `MemKvBlobStore::get` for tests
+* Fix: `TLVElement::u8`, `u16`, `u32`, `i8`, `i16` and `i32` read an integer of any encoded width whose value fits, so a peer that uses more octets than needed is understood. A value that does not fit stays a `TypeMismatch`
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

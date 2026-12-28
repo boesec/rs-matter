@@ -260,178 +260,160 @@ impl<'a> TLVElement<'a> {
 
     /// Return the value of this TLV element as an `i8`.
     ///
+    /// A signed integer of any encoded width is accepted, as long as its value fits an `i8`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV S8 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// a signed integer, or its value does not fit.
     pub fn i8(&self) -> Result<i8, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::S8) {
-            Ok(i8::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            Err(TlvErrorCode::TypeMismatch.into())
-        }
+        i8::try_from(self.signed()?).map_err(|_| TlvErrorCode::TypeMismatch.into())
     }
 
     /// Return the value of this TLV element as a `u8`.
     ///
+    /// An unsigned integer of any encoded width is accepted, as long as its value fits a `u8`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV U8 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// an unsigned integer, or its value does not fit.
     pub fn u8(&self) -> Result<u8, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::U8) {
-            Ok(u8::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            Err(TlvErrorCode::TypeMismatch.into())
-        }
+        u8::try_from(self.unsigned()?).map_err(|_| TlvErrorCode::TypeMismatch.into())
     }
 
     /// Return the value of this TLV element as an `i16`.
     ///
+    /// A signed integer of any encoded width is accepted, as long as its value fits an `i16`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV S8 or S16 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// a signed integer, or its value does not fit.
     pub fn i16(&self) -> Result<i16, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::S16) {
-            Ok(i16::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            self.i8().map(|a| a.into())
-        }
+        i16::try_from(self.signed()?).map_err(|_| TlvErrorCode::TypeMismatch.into())
     }
 
     /// Return the value of this TLV element as a `u16`.
     ///
+    /// An unsigned integer of any encoded width is accepted, as long as its value fits a `u16`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV U8 or U16 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// an unsigned integer, or its value does not fit.
     pub fn u16(&self) -> Result<u16, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::U16) {
-            Ok(u16::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            self.u8().map(|a| a.into())
-        }
+        u16::try_from(self.unsigned()?).map_err(|_| TlvErrorCode::TypeMismatch.into())
     }
 
     /// Return the value of this TLV element as an `i32`.
     ///
+    /// A signed integer of any encoded width is accepted, as long as its value fits an `i32`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV S8, S16 or S32 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// a signed integer, or its value does not fit.
     pub fn i32(&self) -> Result<i32, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::S32) {
-            Ok(i32::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            self.i16().map(|a| a.into())
-        }
+        i32::try_from(self.signed()?).map_err(|_| TlvErrorCode::TypeMismatch.into())
     }
 
     /// Return the value of this TLV element as a `u32`.
     ///
+    /// An unsigned integer of any encoded width is accepted, as long as its value fits a `u32`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV U8, U16 or U32 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// an unsigned integer, or its value does not fit.
     pub fn u32(&self) -> Result<u32, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::U32) {
-            Ok(u32::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            self.u16().map(|a| a.into())
-        }
+        u32::try_from(self.unsigned()?).map_err(|_| TlvErrorCode::TypeMismatch.into())
     }
 
     /// Return the value of this TLV element as an `i64`.
     ///
+    /// A signed integer of any encoded width is accepted, as long as its value fits an `i64`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV S8, S16, S32 or S64 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// a signed integer, or its value does not fit.
     pub fn i64(&self) -> Result<i64, TlvError> {
-        let control = self.control()?;
-
-        if matches!(control.value_type, TLVValueType::S64) {
-            Ok(i64::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            self.i32().map(|a| a.into())
-        }
+        self.signed()
     }
 
     /// Return the value of this TLV element as a `u64`.
     ///
+    /// An unsigned integer of any encoded width is accepted, as long as its value fits a `u64`:
+    /// an encoder is free to use more octets than the value needs.
+    ///
     /// Returns an error with code `TlvErrorCode::Malformed` if the wrapped TLV byte slice
     /// contains malformed TLV data.
     ///
-    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the value of the TLV element is not
-    /// a TLV U8, U16, U32 or U64 value.
+    /// Returns an error with code `TlvErrorCode::TypeMismatch` if the TLV element is not
+    /// an unsigned integer, or its value does not fit.
     pub fn u64(&self) -> Result<u64, TlvError> {
+        self.unsigned()
+    }
+
+    /// The value of a signed integer element of any width.
+    fn signed(&self) -> Result<i64, TlvError> {
         let control = self.control()?;
 
-        if matches!(control.value_type, TLVValueType::U64) {
-            Ok(u64::from_le_bytes(
-                self.0
-                    .value(control)?
-                    .try_into()
-                    .map_err(|_| TlvErrorCode::Malformed)?,
-            ))
-        } else {
-            self.u32().map(|a| a.into())
+        if !matches!(
+            control.value_type,
+            TLVValueType::S8 | TLVValueType::S16 | TLVValueType::S32 | TLVValueType::S64
+        ) {
+            return Err(TlvErrorCode::TypeMismatch.into());
         }
+
+        let value = self.0.value(control)?;
+
+        // Little-endian two's complement: the sign bit of the last octet fills the rest
+        let negative = value.last().is_some_and(|last| last & 0x80 != 0);
+        let mut bytes = if negative { [0xff; 8] } else { [0; 8] };
+        bytes
+            .get_mut(..value.len())
+            .ok_or(TlvErrorCode::Malformed)?
+            .copy_from_slice(value);
+
+        Ok(i64::from_le_bytes(bytes))
+    }
+
+    /// The value of an unsigned integer element of any width.
+    fn unsigned(&self) -> Result<u64, TlvError> {
+        let control = self.control()?;
+
+        if !matches!(
+            control.value_type,
+            TLVValueType::U8 | TLVValueType::U16 | TLVValueType::U32 | TLVValueType::U64
+        ) {
+            return Err(TlvErrorCode::TypeMismatch.into());
+        }
+
+        let value = self.0.value(control)?;
+
+        let mut bytes = [0; 8];
+        bytes
+            .get_mut(..value.len())
+            .ok_or(TlvErrorCode::Malformed)?
+            .copy_from_slice(value);
+
+        Ok(u64::from_le_bytes(bytes))
     }
 
     /// Return the value of this TLV element as an `f32`.
@@ -2119,6 +2101,108 @@ mod tests {
         assert_eq!(u1.u8().unwrap(), 42);
 
         assert!(iter.next().is_none());
+    }
+
+    /// The anonymous integer element of `value_type` holding the low bytes of `value`.
+    fn integer_element(value_type: u8, width: usize, value: i128) -> [u8; 9] {
+        let mut data = [0; 9];
+        data[0] = value_type;
+        data[1..=width].copy_from_slice(&value.to_le_bytes()[..width]);
+        data
+    }
+
+    // The control octets and widths of the unsigned and the signed integer elements
+    const UNSIGNED: [(u8, usize); 4] = [(0x04, 1), (0x05, 2), (0x06, 4), (0x07, 8)];
+    const SIGNED: [(u8, usize); 4] = [(0x00, 1), (0x01, 2), (0x02, 4), (0x03, 8)];
+
+    macro_rules! assert_reads_any_width {
+        ($read:ident, $t:ty, $elements:expr, $other:expr, $values:expr) => {
+            for (value_type, width) in $elements {
+                let bits = width as u32 * 8;
+                for value in $values {
+                    let value = value as i128;
+                    let signed = i128::from(<$t>::MIN as i64) < 0;
+                    let held = if signed {
+                        (-(1i128 << (bits - 1))..1i128 << (bits - 1)).contains(&value)
+                    } else {
+                        (0..1i128 << bits).contains(&value)
+                    };
+                    if !held {
+                        continue;
+                    }
+                    let data = integer_element(value_type, width, value);
+                    let read = TLVElement::new(&data[..=width]).$read();
+                    match <$t>::try_from(value) {
+                        Ok(expected) => assert_eq!(read.unwrap(), expected, "{value} in {bits}"),
+                        Err(_) => assert_eq!(
+                            read.unwrap_err().code(),
+                            TlvErrorCode::TypeMismatch,
+                            "{value} in {bits}"
+                        ),
+                    }
+                }
+            }
+            // The other signedness is another type, whatever the value
+            for (value_type, width) in $other {
+                let data = integer_element(value_type, width, 1);
+                assert_eq!(
+                    TLVElement::new(&data[..=width]).$read().unwrap_err().code(),
+                    TlvErrorCode::TypeMismatch
+                );
+            }
+        };
+    }
+
+    #[test]
+    fn unsigned_integers_of_any_width_are_read_when_they_fit() {
+        let values = [
+            0u64,
+            1,
+            255,
+            256,
+            65535,
+            65536,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+        ];
+
+        assert_reads_any_width!(u8, u8, UNSIGNED, SIGNED, values);
+        assert_reads_any_width!(u16, u16, UNSIGNED, SIGNED, values);
+        assert_reads_any_width!(u32, u32, UNSIGNED, SIGNED, values);
+        assert_reads_any_width!(u64, u64, UNSIGNED, SIGNED, values);
+    }
+
+    #[test]
+    fn signed_integers_of_any_width_are_read_when_they_fit() {
+        let values = [
+            0i64,
+            -1,
+            i8::MIN as i64,
+            i8::MIN as i64 - 1,
+            i8::MAX as i64 + 1,
+            i16::MIN as i64,
+            i16::MIN as i64 - 1,
+            i16::MAX as i64 + 1,
+            i32::MIN as i64,
+            i32::MIN as i64 - 1,
+            i32::MAX as i64 + 1,
+        ];
+
+        assert_reads_any_width!(i8, i8, SIGNED, UNSIGNED, values);
+        assert_reads_any_width!(i16, i16, SIGNED, UNSIGNED, values);
+        assert_reads_any_width!(i32, i32, SIGNED, UNSIGNED, values);
+        assert_reads_any_width!(i64, i64, SIGNED, UNSIGNED, values);
+    }
+
+    #[test]
+    fn a_truncated_wide_integer_is_malformed() {
+        assert_eq!(
+            TLVElement::new(&[0x06, 0x01, 0x00])
+                .u8()
+                .unwrap_err()
+                .code(),
+            TlvErrorCode::Malformed
+        );
     }
 
     #[test]
