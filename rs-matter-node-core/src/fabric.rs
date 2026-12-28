@@ -179,7 +179,16 @@ mod groups {
     use super::{FabricError, FabricErrorCode};
 
     cfg_if! {
-        if #[cfg(feature = "max-group-keys-per-fabric-5")] {
+        if #[cfg(feature = "max-group-keys-per-fabric-32")] {
+            /// Max number of group key sets per fabric (excluding the IPK, key set ID 0).
+            pub const MAX_GROUP_KEYS_PER_FABRIC: usize = 32;
+        } else if #[cfg(feature = "max-group-keys-per-fabric-16")] {
+            /// Max number of group key sets per fabric (excluding the IPK, key set ID 0).
+            pub const MAX_GROUP_KEYS_PER_FABRIC: usize = 16;
+        } else if #[cfg(feature = "max-group-keys-per-fabric-8")] {
+            /// Max number of group key sets per fabric (excluding the IPK, key set ID 0).
+            pub const MAX_GROUP_KEYS_PER_FABRIC: usize = 8;
+        } else if #[cfg(feature = "max-group-keys-per-fabric-5")] {
             /// Max number of group key sets per fabric (excluding the IPK, key set ID 0).
             pub const MAX_GROUP_KEYS_PER_FABRIC: usize = 5;
         } else if #[cfg(feature = "max-group-keys-per-fabric-4")] {
@@ -2862,6 +2871,17 @@ pub(crate) mod tests {
         persist.run().unwrap();
     }
 
+    /// The size of the stored record of the fabric `fab_idx`.
+    fn record_len(store: &MemKvBlobStore, fab_idx: NonZeroU8) -> usize {
+        let mut buf = [0; 8192];
+        store
+            .clone()
+            .load(FABRIC_KEYS_START + fab_idx.get() as u16, &mut buf)
+            .unwrap()
+            .unwrap()
+            .len()
+    }
+
     /// Load a fresh `Fabrics` from `kv`.
     fn load_all(kv: &MemKv) -> Fabrics {
         let mut fabrics = Fabrics::new();
@@ -3068,6 +3088,73 @@ pub(crate) mod tests {
                 .fab_idx(),
             idx(1)
         );
+    }
+
+    /// A fabric with every group key set taken, each with all its epoch keys, and
+    /// a group mapped to each, is stored and loaded without loss.
+    #[test]
+    fn every_group_key_set_is_stored_and_loaded() {
+        use crate::fabric::{GroupKeyMapping, MAX_GROUPS_PER_FABRIC, MAX_GROUP_KEYS_PER_FABRIC};
+        use crate::group_keys::{GroupEpochKeyEntry, GroupKeySet, GROUP_MAX_EPOCH_KEYS};
+
+        let crypto = test_only_crypto();
+        let mut fabrics = Fabrics::new();
+        add_fabric(&crypto, &mut fabrics, 0xa, 0x1a);
+
+        let store = MemKvBlobStore::default();
+        let kv = MemKv::new(store.clone());
+        store_all(&fabrics, &kv);
+        let without = record_len(&store, idx(1));
+
+        let groups = fabrics.get_mut(idx(1)).unwrap().groups_mut();
+        for id in 1..=MAX_GROUP_KEYS_PER_FABRIC as u16 {
+            let mut key_set = GroupKeySet {
+                group_key_set_id: 0x1000 + id,
+                group_key_security_policy: 0,
+                epoch_keys: crate::utils::storage::Vec::new(),
+            };
+            for key in 0..GROUP_MAX_EPOCH_KEYS as u8 {
+                key_set
+                    .epoch_keys
+                    .push(GroupEpochKeyEntry {
+                        epoch_key: crate::crypto::CanonAeadKey::new_from_ref(CanonAeadKeyRef::new(
+                            &[id as u8 ^ (key << 6); AEAD_CANON_KEY_LEN],
+                        )),
+                        epoch_start_time: u64::MAX - u64::from(key),
+                    })
+                    .unwrap();
+            }
+            groups.key_set_add(key_set).unwrap();
+        }
+        let with_keys = {
+            store_all(&fabrics, &kv);
+            record_len(&store, idx(1)) - without
+        };
+        // The number the `max-group-keys-per-fabric-*` features are documented with
+        assert!(
+            with_keys <= 105 * MAX_GROUP_KEYS_PER_FABRIC,
+            "{with_keys} bytes for {MAX_GROUP_KEYS_PER_FABRIC} key sets"
+        );
+
+        let groups = fabrics.get_mut(idx(1)).unwrap().groups_mut();
+        for group in 0..MAX_GROUPS_PER_FABRIC as u16 {
+            groups
+                .key_map_add(GroupKeyMapping {
+                    group_id: 0x100 + group,
+                    group_key_set_id: 0x1001 + group % MAX_GROUP_KEYS_PER_FABRIC as u16,
+                })
+                .unwrap();
+        }
+        store_all(&fabrics, &kv);
+
+        let loaded = load_all(&kv);
+        assert_eq!(loaded.iter().count(), 1);
+        let loaded = loaded.get(idx(1)).unwrap();
+        assert_eq!(
+            loaded.groups().key_set_iter().count(),
+            MAX_GROUP_KEYS_PER_FABRIC
+        );
+        assert_same_fabric(fabrics.get(idx(1)).unwrap(), loaded);
     }
 
     #[test]

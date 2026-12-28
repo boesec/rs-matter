@@ -41,6 +41,11 @@ max-groups-per-fabric-5 = []
 max-groups-per-fabric-4 = []
 
 # Number of group keys per fabric.
+# Every key set takes 88 bytes of RAM in every fabric, used or not, and up to 105 bytes in the
+# BLOB of its fabric: with the larger tables, check that the `kv-blob-store-*` takes a full fabric.
+max-group-keys-per-fabric-32 = []
+max-group-keys-per-fabric-16 = []
+max-group-keys-per-fabric-8 = []
 max-group-keys-per-fabric-5 = []
 max-group-keys-per-fabric-4 = []
 # Default number of group keys per fabric (Matter requires a minimum of 1 group keys per fabric).
