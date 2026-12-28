@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* New: the `max-group-keys-per-fabric-8`, `-16` and `-32` features, for a controller that gives every group a key set of its own. A key set takes 88 bytes of `Matter` in every fabric, and up to 105 bytes in the BLOB of its fabric
 * New: a group message is sent with header privacy (the `P` flag): `Exchange::initiate_group` obfuscates the Message Counter, the Source Node ID and the Group ID of its message, as the Matter SDK and matter.js do for every group message. `Exchange::initiate_group_with` has the choice, for members that do not read such messages
 * New: the `max-sessions-128` and `max-sessions-256` features, for a controller that keeps a session with many nodes. The session table is part of `Matter`, so initialize it in place, or run on a thread with a stack that holds it
 * Fix: the data of commands and attribute writes, the fields that the TLV builders write, the decrypted payloads and the persisted values are no longer logged, at any level. They can contain secrets, such as the IPK in `AddNOC`, the epoch keys in `KeySetWrite` and Wi-Fi credentials. The logs have their lengths instead, and the `log-tlv-payload` feature brings them back
