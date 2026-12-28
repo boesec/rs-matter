@@ -377,6 +377,11 @@ required-features = ["async-io", "groups", "max-group-keys-per-fabric-2", "max-g
 name = "group_invoke"
 required-features = ["groups", "max-group-keys-per-fabric-2", "max-groups-per-fabric-4", "max-group-endpoints-per-fabric-100"]
 
+# As for `mcsp`: the sender and the member of the group need a group key set and a key map.
+[[test]]
+name = "group_send"
+required-features = ["groups", "max-group-keys-per-fabric-2", "max-groups-per-fabric-4"]
+
 # Checks that the futures of a node are `Send`, which they are only with `send-sync`.
 [[test]]
 name = "send_sync"

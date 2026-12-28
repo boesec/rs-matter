@@ -943,6 +943,12 @@ impl Session {
                 .take()
         });
 
+        // Whether that message goes out with header privacy.
+        #[cfg(feature = "groups")]
+        let group_privacy = exch_index.is_some_and(|exchange_index| {
+            unwrap!(self.exchanges[exchange_index].as_ref()).group_privacy
+        });
+
         let retransmission = ctr.is_some();
 
         let is_group = matches!(self.mode, SessionMode::Group { .. });
@@ -1012,6 +1018,12 @@ impl Session {
             use super::plain_hdr::SecFlags;
             tx_header.plain.sec_flags |= SecFlags::GROUP_SESSION;
             tx_header.plain.set_control_msg(is_control);
+
+            // Header privacy is for the data messages the application asked
+            // it for. A control message (MCSP) answers a peer that is
+            // addressed by its node id and stays in the clear.
+            #[cfg(feature = "groups")]
+            tx_header.plain.set_privacy(group_privacy && !is_control);
         }
 
         tx_header.proto.adjust_reliability(false, &self.peer_addr);
@@ -1144,6 +1156,8 @@ impl Session {
             mrp: ReliableMessage::new(),
             #[cfg(feature = "groups")]
             group_data_ctr: None,
+            #[cfg(feature = "groups")]
+            group_privacy: false,
         });
 
         let exch_index = if self.exchanges.len() < MAX_EXCHANGES {
@@ -2787,7 +2801,6 @@ pub(crate) fn privacy_crypt<C: Crypto>(
 ) -> Result<(), Error> {
     use crate::crypto::Aead as _;
 
-    const PRIVACY_KEY_INFO: &[u8] = b"PrivacyKey";
     const MIC_FRAGMENT_OFFSET: usize = 5;
     // Message Counter, Source Node ID and the longer of the destinations
     const MAX_COVERED: usize = 4 + 8 + 8;
@@ -2796,11 +2809,7 @@ pub(crate) fn privacy_crypt<C: Crypto>(
         return Err(ErrorCode::InvalidData.into());
     }
 
-    let mut privacy_key = crate::crypto::AEAD_KEY_ZEROED;
-    crypto
-        .kdf()?
-        .expand(&[], op_key, PRIVACY_KEY_INFO, &mut privacy_key)
-        .map_err(|_| ErrorCode::InvalidData)?;
+    let privacy_key = derive_privacy_key(&crypto, op_key)?;
 
     let mut nonce = crate::crypto::AEAD_NONCE_ZEROED;
     {
@@ -2824,6 +2833,23 @@ pub(crate) fn privacy_crypt<C: Crypto>(
     covered.copy_from_slice(&data[..len]);
 
     Ok(())
+}
+
+/// Derive the key that obfuscates the header of a private group message from
+/// the operational group key that encrypts the message (see [`privacy_crypt`]).
+pub(crate) fn derive_privacy_key<C: Crypto>(
+    crypto: C,
+    op_key: CanonAeadKeyRef<'_>,
+) -> Result<CanonAeadKey, Error> {
+    const PRIVACY_KEY_INFO: &[u8] = b"PrivacyKey";
+
+    let mut privacy_key = crate::crypto::AEAD_KEY_ZEROED;
+    crypto
+        .kdf()?
+        .expand(&[], op_key, PRIVACY_KEY_INFO, &mut privacy_key)
+        .map_err(|_| ErrorCode::InvalidData)?;
+
+    Ok(privacy_key)
 }
 
 /// Derive the Group Session ID from an operational group key.
@@ -3036,6 +3062,210 @@ mod tests {
             &mut message[PlainHdr::PRIVACY_OFFSET..vector::HDR_LEN],
         ));
         assert_eq!(message, vector::ON_THE_WIRE);
+    }
+
+    /// A sender that builds the SDK's private group message from its parts -
+    /// the header fields, the protocol header and the group key - puts on
+    /// the wire, byte for byte, what the SDK's transport tests expect there.
+    #[test]
+    fn encoding_gives_the_sdk_private_group_message() {
+        use sdk_private_group_message as vector;
+
+        let op_key = sdk_op_key();
+
+        let mut hdr = PacketHdr::new();
+        hdr.plain.sess_id = vector::SESSION_ID;
+        hdr.plain.ctr = vector::MSG_CTR;
+        hdr.plain.set_group_session(true);
+        hdr.plain.set_privacy(true);
+        hdr.plain.set_src_nodeid(Some(vector::SRC_NODE_ID));
+        hdr.plain.set_dst_groupcast_nodeid(Some(vector::GROUP_ID));
+        // The protocol header of the vector: initiator, opcode 0x64,
+        // exchange 0x0eee, protocol 0x7d20, and no payload
+        hdr.proto.set_initiator();
+        hdr.proto.proto_opcode = 0x64;
+        hdr.proto.exch_id = 0x0eee;
+        hdr.proto.proto_id = 0x7d20;
+
+        let mut buf = [0; 128];
+        let mut wb = WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
+        unwrap!(hdr.encode(
+            test_only_crypto(),
+            Some(op_key.reference()),
+            vector::SRC_NODE_ID,
+            &mut wb
+        ));
+
+        assert_eq!(wb.as_slice(), vector::ON_THE_WIRE);
+
+        // Without the flag, the same message has its header in the clear
+        hdr.plain.set_privacy(false);
+        let mut buf = [0; 128];
+        let mut wb = WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
+        unwrap!(hdr.encode(
+            test_only_crypto(),
+            Some(op_key.reference()),
+            vector::SRC_NODE_ID,
+            &mut wb
+        ));
+        assert_eq!(
+            wb.as_slice()[PlainHdr::PRIVACY_OFFSET..vector::HDR_LEN],
+            vector::UNCOVERED[PlainHdr::PRIVACY_OFFSET..vector::HDR_LEN]
+        );
+    }
+
+    /// Header privacy is defined for group keys: a message of another
+    /// session that asks for it is not encoded.
+    #[test]
+    fn encoding_refuses_privacy_without_a_group_key() {
+        let op_key = sdk_op_key();
+
+        let mut hdr = PacketHdr::new();
+        hdr.plain.sess_id = 1;
+        hdr.plain.set_privacy(true);
+
+        for enc_key in [None, Some(op_key.reference())] {
+            let mut buf = [0; 128];
+            let mut wb =
+                WriteBuf::new_with(&mut buf, PacketHdr::HDR_RESERVE, PacketHdr::HDR_RESERVE);
+            assert!(hdr.encode(test_only_crypto(), enc_key, 1, &mut wb).is_err());
+        }
+    }
+
+    /// The privacy keys of the Matter SDK's crypto tests (connectedhomeip,
+    /// `src/crypto/tests/TestChipCryptoPAL.cpp`, `TestGroup_PrivacyKeyDerivation`):
+    /// operational group keys and the privacy keys derived from them. The
+    /// third is the example of the Matter Core spec.
+    #[test]
+    fn privacy_key_matches_the_sdk_vectors() {
+        const VECTORS: [([u8; 16], [u8; 16]); 3] = [
+            (
+                [
+                    0x1f, 0x19, 0xed, 0x3c, 0xef, 0x8a, 0x21, 0x1b, 0xaf, 0x30, 0x6f, 0xae, 0xee,
+                    0xe7, 0xaa, 0xc6,
+                ],
+                [
+                    0xb8, 0x27, 0x9f, 0x89, 0x62, 0x1e, 0xd3, 0x27, 0xa9, 0xc3, 0x9f, 0x6a, 0x27,
+                    0x24, 0x73, 0x58,
+                ],
+            ),
+            (
+                [
+                    0xaa, 0x97, 0x9a, 0x48, 0xbd, 0x8c, 0xdf, 0x29, 0x3a, 0x07, 0x09, 0xb9, 0xc1,
+                    0xeb, 0x19, 0x30,
+                ],
+                [
+                    0xf7, 0x25, 0x70, 0xc3, 0xc0, 0x89, 0xa0, 0xfe, 0x28, 0x75, 0x83, 0x57, 0xaf,
+                    0xff, 0xb8, 0xd2,
+                ],
+            ),
+            (
+                [
+                    0xa6, 0xf5, 0x30, 0x6b, 0xaf, 0x6d, 0x05, 0x0a, 0xf2, 0x3b, 0xa4, 0xbd, 0x6b,
+                    0x9d, 0xd9, 0x60,
+                ],
+                [
+                    0x01, 0xf8, 0xd1, 0x92, 0x71, 0x26, 0xf1, 0x94, 0x08, 0x25, 0x72, 0xd4, 0x9b,
+                    0x1f, 0xdc, 0x73,
+                ],
+            ),
+        ];
+
+        let crypto = test_only_crypto();
+
+        for (op_key_bytes, privacy_key_bytes) in VECTORS {
+            let mut op_key = AEAD_KEY_ZEROED;
+            unwrap!(op_key.try_load_from_slice(&op_key_bytes));
+
+            let privacy_key = unwrap!(derive_privacy_key(&crypto, op_key.reference()));
+
+            assert_eq!(privacy_key.access(), &privacy_key_bytes);
+        }
+    }
+
+    /// What a sender derives from a group key set, against the vectors of the
+    /// Matter SDK (connectedhomeip,
+    /// `src/crypto/tests/TestGroupOperationalCredentials.cpp`): the epoch keys
+    /// of a key set and the compressed fabric ID give the operational group
+    /// key, the Group Session ID and the privacy key.
+    #[test]
+    fn group_key_set_derivation_matches_the_sdk_vectors() {
+        use crate::crypto::group_keys::KeySet;
+
+        // The example of the Matter Core spec, "Compressed Fabric Identifier"
+        const COMPRESSED_FABRIC_ID: u64 = 0x87e1_b004_e235_a130;
+
+        struct Vector {
+            epoch_key: [u8; 16],
+            session_id: u16,
+            op_key: [u8; 16],
+            privacy_key: [u8; 16],
+        }
+
+        const VECTORS: [Vector; 3] = [
+            Vector {
+                epoch_key: [0x00; 16],
+                session_id: 0x479e,
+                op_key: [
+                    0xc5, 0xf2, 0x69, 0x01, 0x87, 0x11, 0x51, 0x50, 0xc3, 0x56, 0xad, 0x93, 0xb3,
+                    0x85, 0xbb, 0x0f,
+                ],
+                privacy_key: [
+                    0xf5, 0xce, 0x81, 0x88, 0x1d, 0x11, 0x18, 0xc5, 0xc8, 0x91, 0xc9, 0x06, 0x0b,
+                    0xc7, 0x70, 0x09,
+                ],
+            },
+            Vector {
+                epoch_key: [
+                    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+                    0x1d, 0x1e, 0x1f,
+                ],
+                session_id: 0xa512,
+                op_key: [
+                    0xae, 0xd9, 0x56, 0x95, 0xf3, 0x75, 0xd2, 0xce, 0x78, 0x55, 0x6a, 0x41, 0x73,
+                    0x0c, 0x3f, 0x43,
+                ],
+                privacy_key: [
+                    0xdc, 0x90, 0xdb, 0x2e, 0x61, 0x76, 0x5a, 0x42, 0x60, 0x7f, 0xaf, 0xaf, 0x16,
+                    0x37, 0x40, 0x0a,
+                ],
+            },
+            Vector {
+                epoch_key: [
+                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c,
+                    0x2d, 0x2e, 0x2f,
+                ],
+                session_id: 0xd800,
+                op_key: [
+                    0x35, 0xca, 0x34, 0x6e, 0x5e, 0x24, 0xbb, 0xbe, 0x88, 0x9c, 0xf4, 0xd3, 0x5c,
+                    0x5e, 0x82, 0x0a,
+                ],
+                privacy_key: [
+                    0xb1, 0xfb, 0x3e, 0x79, 0xa2, 0xff, 0x27, 0xf3, 0x70, 0x4d, 0x2b, 0xe9, 0x19,
+                    0x2d, 0xb6, 0x07,
+                ],
+            },
+        ];
+
+        let crypto = test_only_crypto();
+
+        for vector in VECTORS {
+            let mut epoch_key = AEAD_KEY_ZEROED;
+            unwrap!(epoch_key.try_load_from_slice(&vector.epoch_key));
+
+            let mut key_set = KeySet::new();
+            unwrap!(key_set.update(&crypto, epoch_key.reference(), &COMPRESSED_FABRIC_ID));
+
+            assert_eq!(key_set.op_key().access(), &vector.op_key);
+            assert_eq!(
+                unwrap!(derive_group_session_id(&crypto, key_set.op_key())),
+                vector.session_id
+            );
+            assert_eq!(
+                unwrap!(derive_privacy_key(&crypto, key_set.op_key())).access(),
+                &vector.privacy_key
+            );
+        }
     }
 
     /// What is no MIC, or more than a header can hold, is refused and not
