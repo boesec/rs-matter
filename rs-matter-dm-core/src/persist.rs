@@ -517,6 +517,42 @@ where
         })
     }
 
+    /// Like [`Persist::store_tlv`], for a value that must not grow beyond what
+    /// can be stored.
+    ///
+    /// A value that does not fit the buffer is no failure of the storage that
+    /// might pass: it cannot be stored until it is smaller again. Its error,
+    /// `BufferTooSmall`, is returned also when this `Persist` is not strict, so
+    /// that the caller can refuse the change that made the value grow, instead
+    /// of going on with a value that is gone after the next restart. The other
+    /// errors are logged and ignored unless strict, as with `store_tlv`.
+    pub fn store_tlv_fitting<T: ToTLV>(&mut self, key: u16, tlv: T) -> Result<(), PersistError> {
+        let result = self.kvb.access(|kvb, buf| {
+            if !buf.is_empty() {
+                // A no-op access (e.g. a dummy store with an empty buffer) skips persistence
+                let mut wb = WriteBuf::new(buf);
+
+                tlv.to_tlv(&TLVTag::Anonymous, &mut wb)?;
+
+                let len = wb.get_tail();
+                let (data, buf) = buf.split_at_mut(len);
+                kvb.store(key, data, buf)?;
+            }
+
+            Ok::<_, PersistError>(())
+        });
+
+        match result {
+            Err(e) if e.code() == PersistErrorCode::BufferTooSmall => Err(e),
+            result => self.check(key, result),
+        }
+    }
+
+    /// The key-value store access of this `Persist`.
+    pub fn kv(&self) -> &S {
+        &self.kvb
+    }
+
     /// Load a value from the storage with the specified key by calling the
     /// provided closure to deserialize it, or `None` if there is no value under
     /// that key.
@@ -932,6 +968,15 @@ mod mem {
             Self::default()
         }
 
+        /// The value stored under `key`.
+        pub fn get(&self, key: u16) -> Option<Vec<u8>> {
+            self.blobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        }
+
         /// Whether a value is stored under `key`.
         pub fn contains_key(&self, key: u16) -> bool {
             self.blobs
@@ -1003,9 +1048,15 @@ mod mem {
     impl MemKv {
         /// Create a new access over `store`.
         pub fn new(store: MemKvBlobStore) -> Self {
+            Self::with_buf_len(store, 8192)
+        }
+
+        /// Create a new access over `store` with a scratch buffer of `len`
+        /// bytes, which is the largest value that can be stored through it.
+        pub fn with_buf_len(store: MemKvBlobStore, len: usize) -> Self {
             Self {
                 store: Mutex::new(store),
-                buf: Mutex::new(std::vec![0; 8192]),
+                buf: Mutex::new(std::vec![0; len]),
             }
         }
     }
@@ -1278,6 +1329,59 @@ mod tests {
         Persist::new(&shared)
             .store(1, |_| Ok::<_, PersistError>(Some(1)))
             .unwrap();
+    }
+
+    /// A value that does not fit the buffer is told to the caller that asks
+    /// for it, strict or not, and nothing is stored. A storage that fails is
+    /// ignored unless strict, as everywhere.
+    #[test]
+    fn persist_store_tlv_fitting_tells_of_a_value_that_does_not_fit() {
+        let mem = MemKvBlobStore::default();
+        // An octet string of 8 bytes is 10 bytes of TLV
+        let buf = Mutex::new([0u8; 10]);
+        let shared = SharedKvBlobStore::new(mem.clone(), &buf);
+
+        let fits = crate::tlv::Octets(&[0x55; 8]);
+        let too_large = crate::tlv::Octets(&[0xaa; 9]);
+
+        for strict in [false, true] {
+            let mut persist = if strict {
+                Persist::strict(&shared)
+            } else {
+                Persist::new(&shared)
+            };
+
+            persist.store_tlv_fitting(1, fits).unwrap();
+            let stored = mem.get(1).unwrap();
+            assert_eq!(stored.len(), 10);
+
+            let err = persist.store_tlv_fitting(1, too_large).unwrap_err();
+            assert_eq!(err.code(), PersistErrorCode::BufferTooSmall);
+            assert_eq!(mem.get(1).unwrap(), stored, "the value stored before stays");
+        }
+
+        // The same value with `store_tlv` is logged and ignored
+        Persist::new(&shared).store_tlv(1, too_large).unwrap();
+
+        // A storage that fails
+        let failing = MemKvBlobStore {
+            fail_store: true,
+            ..Default::default()
+        };
+        let shared = SharedKvBlobStore::new(failing, &buf);
+        Persist::new(&shared).store_tlv_fitting(1, fits).unwrap();
+        let err = Persist::strict(&shared)
+            .store_tlv_fitting(1, fits)
+            .unwrap_err();
+        assert_eq!(err.code(), PersistErrorCode::NoSpace);
+
+        // Nothing is asked of a store without a buffer
+        let buf = Mutex::new([0u8; 0]);
+        let shared = SharedKvBlobStore::new(mem.clone(), &buf);
+        Persist::new(&shared)
+            .store_tlv_fitting(2, too_large)
+            .unwrap();
+        assert!(mem.get(2).is_none());
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::dm::{Cluster, Dataver, InvokeContext, ReadContext};
 use crate::error::{Error, ErrorCode};
 use crate::fabric::{FabricErrorCode, FabricPersist};
 use crate::im::encoding::{ImStatusCode, ImStatusErrorCode};
+use crate::persist::PersistErrorCode;
 use crate::tlv::{Nullable, TLVBuilderParent};
 use crate::{with, Matter, MatterState};
 use rs_matter_node::Transaction as _;
@@ -191,7 +192,15 @@ impl GroupsHandler<'_> {
                     // If the failsafe is armed for our fabric, we'll NOT persist the group changes until commissioning is complete.
                     // And we'll LOSE those changes if the failsafe times out before commissioning completes.
                     if !state.failsafe.is_armed_for(fab_idx.get()) {
-                        persist.store(fabric)?;
+                        // A fabric that no longer fits its record has no room for
+                        // the group: the membership is taken back, as it would be
+                        // gone after the next restart
+                        match persist.store_changed(state.fabrics, fab_idx) {
+                            Err(e) if e.code() == PersistErrorCode::NoSpace => {
+                                return Ok((ImStatusErrorCode::ResourceExhausted.into(), false));
+                            }
+                            result => result?,
+                        }
                     }
 
                     self.matter.transport().notify_groups_changed();

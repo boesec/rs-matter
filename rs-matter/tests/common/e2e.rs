@@ -28,7 +28,7 @@ use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::{DataModel, Privilege};
 use rs_matter::error::Error;
 use rs_matter::im::{InteractionModel, InteractionModelState};
-use rs_matter::persist::{DummyKvBlobStore, KvBlobStore};
+use rs_matter::persist::{DummyKvBlobStore, KvBlobStore, KvBlobStoreAccess};
 use rs_matter::respond::{ExchangeHandler, Responder};
 use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::transport::exchange::Exchange;
@@ -282,6 +282,30 @@ impl<C: Crypto> E2eRunner<C> {
         K: KvBlobStore,
         F: FnOnce() -> Result<(), Error>,
     {
+        let kv = self.matter.kv(kv_store);
+
+        self.run_with_kv_access(handler, state, &kv, resume, setup)
+            .await
+    }
+
+    /// Like [`run_with_setup`](Self::run_with_setup), with an access to the
+    /// key-value store of the test's own, instead of one through the buffer of
+    /// the remote (tested) Matter instance: for a test that depends on the size
+    /// of that buffer.
+    #[allow(unused)]
+    pub async fn run_with_kv_access<H, K, F, const NS: usize, const NE: usize>(
+        &self,
+        handler: H,
+        state: &InteractionModelState<NS, NE>,
+        kv: &K,
+        resume: bool,
+        setup: F,
+    ) -> Result<(), Error>
+    where
+        H: DataModel,
+        K: KvBlobStoreAccess,
+        F: FnOnce() -> Result<(), Error>,
+    {
         self.init()?;
         setup()?;
 
@@ -302,14 +326,12 @@ impl<C: Crypto> E2eRunner<C> {
 
         let matter_client = &self.matter_client;
 
-        let kv = self.matter.kv(kv_store);
-
         let dm = InteractionModel::new(
             &self.matter,
             &self.crypto,
             &self.buffers,
             handler,
-            &kv,
+            kv,
             state,
         );
 

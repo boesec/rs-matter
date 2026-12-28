@@ -854,7 +854,9 @@ impl ClusterHandler for NocHandler<'_> {
             let part_of_pending_fabric =
                 state.failsafe.is_armed() && state.failsafe.has_pending_noc_for(fab_idx);
             if !part_of_pending_fabric {
-                persist.store(fabric)?;
+                // A statement or certificate the fabric has no room for in
+                // its record is refused (`RESOURCE_EXHAUSTED`) and taken back
+                persist.store_changed(state.fabrics, fab_idx)?;
             }
 
             Ok(())
