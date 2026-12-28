@@ -161,6 +161,81 @@ fn label_of_a_pending_fabric_is_stored_on_commissioning_complete() {
     assert_eq!(label_after_restart(&store), "home");
 }
 
+/// A label that makes the fabric too large for its record is refused and taken
+/// back: the node would otherwise show a label that is gone after its restart.
+#[test]
+fn a_label_the_fabric_record_has_no_room_for_is_refused() {
+    use rs_matter::persist::{KvBlobStoreAccess as _, MemKv, MemKvBlobStore as Stored};
+
+    let im = runner();
+
+    // The fabric as it is stored when the test begins, without a label
+    let store = Stored::new();
+    im.matter.with_state(|state| {
+        FabricPersist::strict(&MemKv::new(store.clone()))
+            .store(state.fabrics.get(FAB_IDX).unwrap())
+            .unwrap();
+    });
+    let without = store.get(fabric_key()).unwrap().len();
+
+    // Room for a short label, not for one of the 32 bytes a label may have
+    let kv = MemKv::with_buf_len(store.clone(), without + 8);
+
+    let stored_label = || -> String {
+        let mut fabrics = rs_matter::fabric::Fabrics::new();
+        MemKv::new(store.clone())
+            .access(|store, buf| fabrics.load_persist(store, buf))
+            .unwrap();
+        fabrics.get(FAB_IDX).unwrap().label().into()
+    };
+    let label = || -> String {
+        im.matter
+            .with_state(|state| state.fabrics.get(FAB_IDX).unwrap().label().into())
+    };
+
+    let crypto = test_only_crypto();
+    let mut rand = crypto.rand().unwrap();
+
+    let handler = (
+        NODE,
+        endpoints::EthSysHandlerBuilder::new()
+            .netif_diag(&SysNetifs)
+            .build(&im.matter, &mut rand),
+    );
+
+    block_on(
+        select(
+            im.run_with_kv_access(handler, &im.state, &kv, false, || Ok(())),
+            async {
+                assert_eq!(
+                    update_label(&im, "home").await?,
+                    NodeOperationalCertStatusEnum::OK
+                );
+                assert_eq!(stored_label(), "home");
+
+                assert!(
+                    update_label(&im, &"x".repeat(32)).await.is_err(),
+                    "a label that cannot be stored was not refused"
+                );
+                assert_eq!(label(), "home");
+                assert_eq!(stored_label(), "home");
+
+                // The node goes on storing what fits
+                assert_eq!(
+                    update_label(&im, "den").await?,
+                    NodeOperationalCertStatusEnum::OK
+                );
+                assert_eq!(label(), "den");
+                assert_eq!(stored_label(), "den");
+
+                Ok(())
+            },
+        )
+        .coalesce(),
+    )
+    .unwrap()
+}
+
 /// A runner whose fabric may administer the node.
 fn runner() -> E2eRunner<impl Crypto> {
     init_env_logger();

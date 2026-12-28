@@ -684,7 +684,9 @@ impl ClusterHandler for NocHandler<'_> {
                 // is stored with that fabric by `CommissioningComplete`, and is
                 // rolled back with it if the fail-safe expires.
                 if !unchanged && !state.failsafe.has_pending_noc_for(fab_idx) {
-                    persist.store(fabric)?;
+                    // A label the fabric has no room for in its record is
+                    // refused (`RESOURCE_EXHAUSTED`) and taken back
+                    persist.store_changed(state.fabrics, fab_idx)?;
                 }
 
                 Ok(())
