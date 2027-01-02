@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -362,6 +362,10 @@ where
 
     async fn connect(&self, creds: &WirelessCreds<'_>) -> Result<(), NetCtlError> {
         dispatch!(self, ctl => ctl.connect(creds).await)
+    }
+
+    fn may_have_network(&self) -> bool {
+        dispatch!(self, ctl => ctl.may_have_network())
     }
 }
 

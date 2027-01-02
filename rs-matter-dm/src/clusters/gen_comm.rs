@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -489,7 +489,8 @@ impl ClusterHandler for GenCommHandler<'_> {
                     .failsafe
                     .set_max_cumulative_secs(self.commissioning_policy.failsafe_max_cml_secs());
 
-                Ok(state.failsafe.arm(
+                Ok(state.failsafe.arm_over(
+                    sess.get_peer_addr().btp().map(|addr| addr.0),
                     expiry_length_seconds,
                     request.breadcrumb()?,
                     sess.get_session_mode(),

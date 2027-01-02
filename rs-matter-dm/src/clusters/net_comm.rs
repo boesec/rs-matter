@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -480,6 +480,19 @@ pub trait NetCtl: MaybeSendSync {
         &self,
         creds: &WirelessCreds,
     ) -> impl Future<Output = Result<(), NetCtlError>> + MaybeSend;
+
+    /// Return whether the node may have a network although the last `connect` failed: it had
+    /// one before, or the attempt may still get it onto one, e.g. because it could not be
+    /// taken back.
+    ///
+    /// `false` ends a commissioning whose BLE link is lost, because nobody can reach the
+    /// node to complete it (see `Matter::connect_failed`). Called right after `connect`, or
+    /// after it was cancelled.
+    ///
+    /// Default implementation returns `true`, for a controller that does not know
+    fn may_have_network(&self) -> bool {
+        true
+    }
 }
 
 impl<T> NetCtl for &T
@@ -526,6 +539,10 @@ where
 
     fn connect(&self, creds: &WirelessCreds<'_>) -> impl Future<Output = Result<(), NetCtlError>> {
         (*self).connect(creds)
+    }
+
+    fn may_have_network(&self) -> bool {
+        (*self).may_have_network()
     }
 }
 
@@ -1655,10 +1672,20 @@ where
         if matches!(status, NetworkCommissioningStatusEnum::Success) {
             self.apply_enabled()?;
 
-            (status, err_code, _) = NetworkCommissioningStatusEnum::map_ctl(
+            // From here on, the commissioner may go on over the network
+            let id = self
+                .matter
+                .with_state(|state| state.failsafe.connect_started());
+
+            let result =
                 connect_with_retries(&self.net_ctl, &creds, CONNECT_NETWORK_DELAYS_MS, timeout_ms)
-                    .await,
-            )?;
+                    .await;
+
+            if result.is_err() && !self.net_ctl.may_have_network() {
+                self.matter.connect_failed(id);
+            }
+
+            (status, err_code, _) = NetworkCommissioningStatusEnum::map_ctl(result)?;
         }
 
         self.apply_breadcrumb(&ctx, status, request.breadcrumb()?)?;

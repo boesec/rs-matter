@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2022-2026 Project CHIP Authors
+ *    Copyright (c) 2022-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -30,6 +30,7 @@ mod gen_diag;
 #[cfg(feature = "groups")]
 mod groups;
 mod grp_key_mgmt;
+mod link_lost;
 mod long_reads;
 mod provisional;
 mod root_validity;

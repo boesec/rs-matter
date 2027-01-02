@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2024-2026 Project CHIP Authors
+ *    Copyright (c) 2024-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -33,7 +33,7 @@ use rs_matter::respond::{ExchangeHandler, Responder};
 use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::{
-    Address, NetworkReceive, NetworkSend, NoNetwork, MAX_RX_PACKET_SIZE, MAX_TX_PACKET_SIZE,
+    Address, BtAddr, NetworkReceive, NetworkSend, NoNetwork, MAX_RX_PACKET_SIZE, MAX_TX_PACKET_SIZE,
 };
 use rs_matter::transport::session::{NocCatIds, ReservedSession, SessionMode};
 use rs_matter::transport::MatterBuffers;
@@ -53,6 +53,18 @@ const TEST_PEER_ADDR: Address =
 
 const TEST_PEER_TCP_ADDR: Address =
     Address::Tcp(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+
+/// The address of the session of [`new_default_btp_runner`].
+#[allow(unused)]
+pub const TEST_PEER_BTP_ADDR: BtAddr = BtAddr([6, 0, 0, 0, 0, 9]);
+
+/// Create a new runner with default category IDs, whose session runs over BTP.
+#[allow(unused)]
+pub fn new_default_btp_runner() -> E2eRunner<impl Crypto> {
+    let mut runner = new_default_runner();
+    runner.peer_addr = Address::Btp(TEST_PEER_BTP_ADDR);
+    runner
+}
 
 /// Create a new runner with default category IDs.
 pub fn new_default_runner() -> E2eRunner<impl Crypto> {
