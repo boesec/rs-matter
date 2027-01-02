@@ -404,6 +404,7 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
                 // (dropping) the first messages the peer would send us on the newly-established session,
                 // as it might start using it right after it receives the response, while it is still marked
                 // as reserved.
+                let session_id = session.id();
                 session.complete();
 
                 // Per CHIP `CommissioningWindowManager::OnSessionEstablished`,
@@ -415,6 +416,7 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
                     if !state.failsafe.is_armed() {
                         let session_mode = SessionMode::Pase { fab_idx: 0 };
                         state.failsafe.arm_over(
+                            session_id,
                             peer_addr.btp().map(|addr| addr.0),
                             crate::failsafe::DEFAULT_FAILSAFE_EXPIRY_SECS,
                             0,

@@ -191,6 +191,12 @@ impl<C: Crypto> E2eRunner<C> {
         )
     }
 
+    /// The address of the session between the two instances, which every packet comes from.
+    #[allow(unused)]
+    pub fn peer_addr(&self) -> Address {
+        self.peer_addr
+    }
+
     /// Get the Matter instance for the local node (the test driver).
     pub fn matter_client(&self) -> &Matter<'static> {
         &self.matter_client

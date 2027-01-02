@@ -490,6 +490,7 @@ impl ClusterHandler for GenCommHandler<'_> {
                     .set_max_cumulative_secs(self.commissioning_policy.failsafe_max_cml_secs());
 
                 Ok(state.failsafe.arm_over(
+                    sess.id,
                     sess.get_peer_addr().btp().map(|addr| addr.0),
                     expiry_length_seconds,
                     request.breadcrumb()?,

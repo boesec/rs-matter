@@ -58,13 +58,14 @@ fn passcode_session(matter: &Matter<'_>, number: u16, addr: Address, arm: bool) 
             None,
         )
         .unwrap();
+    let id = session.id();
     session.complete();
 
     if arm {
         matter.with_state(|state| {
             state
                 .failsafe
-                .arm_over(addr.btp().map(|addr| addr.0), 60, 7, &mode, false)
+                .arm_over(id, addr.btp().map(|addr| addr.0), 60, 7, &mode, false)
                 .unwrap()
         });
     }

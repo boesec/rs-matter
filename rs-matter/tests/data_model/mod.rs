@@ -34,6 +34,7 @@ mod link_lost;
 mod long_reads;
 mod provisional;
 mod root_validity;
+mod session_closed;
 mod subscribe;
 mod thermostat;
 mod timed_requests;

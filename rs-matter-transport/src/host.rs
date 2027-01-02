@@ -44,6 +44,12 @@ pub trait TransportHost: MaybeSendSync {
     /// Must not be called with the sessions locked already.
     fn with_fabrics(&self, f: &mut dyn FnMut(&mut Sessions, &Fabrics));
 
+    /// Take note that the peer closed the secure session with the unique id
+    /// `session_id` with a `CloseSession`. The session is removed already.
+    ///
+    /// Must not be called with the sessions locked.
+    fn session_closed_by_peer(&self, _session_id: u32) {}
+
     /// Call `f` with each Matter mDNS service the node publishes.
     fn mdns_services(
         &self,

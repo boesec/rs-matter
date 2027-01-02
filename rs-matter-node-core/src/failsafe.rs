@@ -190,6 +190,9 @@ pub struct ArmedCtx {
     /// The BLE link of the PASE session that armed the context last; `None` if
     /// it was armed over CASE or over the network.
     armed_over: Option<LinkId>,
+    /// The unique id of the PASE session that armed the context last; `None` if
+    /// it was armed over CASE. See [`FailSafe::end_with_session`].
+    armed_by: Option<u32>,
     /// The attempt to connect to a network that was last asked for in this context, while it
     /// is under way and after it succeeded
     connect: Option<ConnectId>,
@@ -209,6 +212,7 @@ impl ArmedCtx {
             fab_idx,
             flags,
             armed_over: None,
+            armed_by: None,
             connect: None,
             link_lost: false,
         }
@@ -476,6 +480,7 @@ impl FailSafe {
             ctx.armed_at = Instant::now();
             ctx.timeout_secs = timeout_secs;
             ctx.armed_over = None;
+            ctx.armed_by = None;
             ctx.link_lost = false;
             self.breadcrumb = breadcrumb;
         } else {
@@ -487,13 +492,15 @@ impl FailSafe {
         Ok(())
     }
 
-    /// Like [`Self::arm`], for a session over the BLE link `link`; `None` for one
-    /// over the network.
+    /// Like [`Self::arm`], for the session with the unique id `session` over the
+    /// BLE link `link`; `None` for one over the network.
     ///
-    /// A fail-safe armed over PASE on a BLE link can end with that link, see
-    /// [`Self::end_with_link`].
+    /// A fail-safe armed over PASE can end with that session, see
+    /// [`Self::end_with_session`], and one armed over PASE on a BLE link with that
+    /// link, see [`Self::end_with_link`].
     pub fn arm_over(
         &mut self,
+        session: u32,
         link: Option<LinkId>,
         timeout_secs: u16,
         breadcrumb: u64,
@@ -503,7 +510,9 @@ impl FailSafe {
         self.arm(timeout_secs, breadcrumb, session_mode, comm_window_open)?;
 
         if let State::Armed(ctx) = &mut self.state {
-            ctx.armed_over = link.filter(|_| matches!(session_mode, SessionMode::Pase { .. }));
+            let pase = matches!(session_mode, SessionMode::Pase { .. });
+            ctx.armed_over = link.filter(|_| pase);
+            ctx.armed_by = pase.then_some(session);
         }
 
         Ok(())
@@ -578,6 +587,30 @@ impl FailSafe {
 
         if ctx.flags.contains(NocFlags::ADD_NOC_RECVD) && (has_network || ctx.connect.is_some()) {
             ctx.link_lost = true;
+            return false;
+        }
+
+        // Unlike the armed timeout, this one is not moved by a re-arm
+        ctx.cumulative_expires_at = Instant::now();
+
+        true
+    }
+
+    /// Let the fail-safe expire now, because the commissioner closed the PASE
+    /// session with the unique id `session`.
+    ///
+    /// This is so if the fail-safe was last armed over that session, and the
+    /// commissioner has not added its NOC yet: after `AddNOC` it may go on with
+    /// CASE, and the fail-safe stays.
+    ///
+    /// Return whether the fail-safe expires now. The rollback is left to the
+    /// next [`Self::check_failsafe_timeout`], as for any other expiry.
+    pub fn end_with_session(&mut self, session: u32) -> bool {
+        let State::Armed(ctx) = &mut self.state else {
+            return false;
+        };
+
+        if ctx.armed_by != Some(session) || ctx.flags.contains(NocFlags::ADD_NOC_RECVD) {
             return false;
         }
 
@@ -2576,11 +2609,16 @@ mod tests {
     const LINK: LinkId = [6, 0, 0, 0, 0, 1];
     /// The one after it.
     const NEXT_LINK: LinkId = [6, 0, 0, 0, 0, 2];
+    /// The unique id of a PASE session of a commissioner.
+    const SESSION: u32 = 3;
+    /// Another one.
+    const NEXT_SESSION: u32 = 4;
 
     /// Arm a fresh fail-safe over `session_mode` on `link`.
     fn armed_over(link: Option<LinkId>, session_mode: &SessionMode) -> FailSafe {
         let mut fs = FailSafe::new();
-        fs.arm_over(link, 60, 7, session_mode, false).unwrap();
+        fs.arm_over(SESSION, link, 60, 7, session_mode, false)
+            .unwrap();
         fs
     }
 
@@ -2610,7 +2648,8 @@ mod tests {
             assert!(fs.end_with_link(LINK, has_network));
 
             // Not even a re-arm that comes in between holds it up
-            fs.arm_over(Some(LINK), 60, 8, &pase(0), false).unwrap();
+            fs.arm_over(SESSION, Some(LINK), 60, 8, &pase(0), false)
+                .unwrap();
 
             assert_eq!(
                 expired(&mut fs, &mut fabrics),
@@ -2622,7 +2661,7 @@ mod tests {
             assert_eq!(fs.breadcrumb(), 0);
 
             // The next one is armed for its whole time
-            fs.arm_over(Some(NEXT_LINK), 60, 1, &pase(0), false)
+            fs.arm_over(SESSION, Some(NEXT_LINK), 60, 1, &pase(0), false)
                 .unwrap();
             assert!(!fs.end_with_link(LINK, has_network));
             assert_eq!(expired(&mut fs, &mut fabrics), None);
@@ -2643,7 +2682,7 @@ mod tests {
             }
 
             // `arm_over` again keeps what the context knows
-            fs.arm_over(Some(LINK), 60, 7, &pase(fab_idx.get()), false)
+            fs.arm_over(SESSION, Some(LINK), 60, 7, &pase(fab_idx.get()), false)
                 .unwrap();
 
             let ends = !has_network && !connect;
@@ -2662,6 +2701,70 @@ mod tests {
             assert_eq!(fabrics.get(fab_idx).is_some(), !ends);
             assert_eq!(fs.breadcrumb(), if ends { 0 } else { 7 });
         }
+    }
+
+    #[test]
+    fn a_closed_session_ends_the_fail_safe_before_the_noc() {
+        // Over a link or over the network, with or without a way over a network
+        for (link, connect) in [(Some(LINK), false), (None, false), (None, true)] {
+            let mut fabrics = Fabrics::new();
+            let mut fs = armed_over(link, &pase(0));
+            if connect {
+                fs.connect_started();
+            }
+
+            assert!(!fs.end_with_session(NEXT_SESSION));
+            assert_eq!(expired(&mut fs, &mut fabrics), None);
+            assert!(fs.end_with_session(SESSION));
+
+            assert_eq!(
+                expired(&mut fs, &mut fabrics),
+                Some(Expiry {
+                    removed_fabric: None
+                })
+            );
+            assert!(!fs.is_armed());
+            assert_eq!(fs.breadcrumb(), 0);
+            assert!(!fs.end_with_session(SESSION));
+        }
+    }
+
+    #[test]
+    fn a_closed_session_leaves_the_fail_safe_after_the_noc() {
+        let crypto = test_only_crypto();
+
+        for link in [Some(LINK), None] {
+            let mut fabrics = Fabrics::new();
+            let mut fs = armed_over(link, &pase(0));
+            let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
+
+            assert!(!fs.end_with_session(SESSION));
+            assert_eq!(expired(&mut fs, &mut fabrics), None);
+            assert!(fs.is_armed());
+            assert!(fabrics.get(fab_idx).is_some());
+        }
+    }
+
+    #[test]
+    fn only_the_session_that_armed_last_ends_the_fail_safe() {
+        let mut fs = armed_over(Some(LINK), &pase(0));
+
+        // A re-arm by another passcode session takes it over
+        fs.arm_over(NEXT_SESSION, None, 60, 7, &pase(0), false)
+            .unwrap();
+        assert!(!fs.end_with_session(SESSION));
+        assert!(fs.end_with_session(NEXT_SESSION));
+
+        // Over CASE it belongs to no passcode session
+        let mut fs = armed_over(None, &case(1));
+        assert!(!fs.end_with_session(SESSION));
+
+        // Nor does it after a re-arm that says nothing about the session
+        let mut fs = armed_over(None, &pase(0));
+        fs.arm(60, 7, &pase(0), false).unwrap();
+        assert!(!fs.end_with_session(SESSION));
+
+        assert!(!FailSafe::new().end_with_session(SESSION));
     }
 
     #[test]
@@ -2684,7 +2787,7 @@ mod tests {
         // Armed over the link first, and then by somebody else
         for (link, mode) in [(None, pase(0)), (Some(NEXT_LINK), pase(0))] {
             let mut fs = armed_over(Some(LINK), &pase(0));
-            fs.arm_over(link, 60, 7, &mode, false).unwrap();
+            fs.arm_over(SESSION, link, 60, 7, &mode, false).unwrap();
             assert!(!fs.end_with_link(LINK, false), "{link:?} {mode:?}");
         }
 
@@ -2692,7 +2795,7 @@ mod tests {
         let crypto = test_only_crypto();
         let mut fs = armed_over(Some(LINK), &pase(0));
         let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
-        fs.arm_over(None, 60, 7, &case(fab_idx.get()), false)
+        fs.arm_over(SESSION, None, 60, 7, &case(fab_idx.get()), false)
             .unwrap();
         assert!(!fs.end_with_link(LINK, false));
 
@@ -2769,7 +2872,7 @@ mod tests {
         assert!(!fs.connect_failed(late, false));
 
         // The next one is as far, and its link is lost too
-        fs.arm_over(Some(NEXT_LINK), 60, 1, &pase(0), false)
+        fs.arm_over(SESSION, Some(NEXT_LINK), 60, 1, &pase(0), false)
             .unwrap();
         add_noc_flow(&test_only_crypto(), &mut fs, &mut fabrics, 0xfab, 0x1234);
         let id = fs.connect_started();
@@ -2788,7 +2891,7 @@ mod tests {
         let id = fs.connect_started();
         assert!(!fs.end_with_link(LINK, false));
         // The commissioner is back, over CASE
-        fs.arm_over(None, 60, 7, &case(1), false).unwrap();
+        fs.arm_over(SESSION, None, 60, 7, &case(1), false).unwrap();
         assert!(!fs.connect_failed(id, false));
 
         // ... or has a session and has not armed anew

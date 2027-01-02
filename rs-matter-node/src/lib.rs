@@ -1452,6 +1452,16 @@ impl TransportHost for Matter<'_> {
         &self.transport
     }
 
+    fn session_closed_by_peer(&self, session_id: u32) {
+        let ended = self.with_state(|state| state.failsafe.end_with_session(session_id));
+
+        if ended {
+            info!("The commissioner closed its passcode session, ending its fail-safe");
+
+            self.transport().notify_timeouts_changed();
+        }
+    }
+
     fn with_fabrics(&self, f: &mut dyn FnMut(&mut Sessions, &Fabrics)) {
         self.transport.with_sessions(|sessions| {
             let (sessions, state) = self.state.access(sessions);

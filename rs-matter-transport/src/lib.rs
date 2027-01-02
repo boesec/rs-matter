@@ -2761,19 +2761,23 @@ impl<'a, C: Crypto> TransportRunner<'a, C> {
             return false;
         }
 
-        self.transport.with_sessions(|sessions| {
-            let Some(session_id) = sessions
+        let closed = self.transport.with_sessions(|sessions| {
+            let session_id = sessions
                 .get_for_rx(&packet.peer, &packet.header.plain)
-                .map(|sess| sess.id)
-            else {
-                return false;
-            };
+                .map(|sess| sess.id)?;
 
             sessions.remove(session_id);
             self.transport().notify_session_removed();
 
-            true
-        })
+            Some(session_id)
+        });
+
+        // Outside `with_sessions`, as the node locks them itself
+        if let Some(session_id) = closed {
+            self.node.session_closed_by_peer(session_id);
+        }
+
+        closed.is_some()
     }
 
     /// Whether `payload` is a Secure Channel Status Report carrying `code`.
