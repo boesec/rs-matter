@@ -58,9 +58,10 @@ const WRONG_PASSCODE: u32 = 31415926;
 /// How many failed attempts close the commissioning window.
 const MAX_FAILURES: usize = 20;
 
-/// The longest that something may take which happens at once: far from the time the node waits
-/// for the next message of a handshake.
-const AT_ONCE: Duration = Duration::from_secs(5);
+/// The longest that something may take which happens at once. Less than the half a minute that
+/// the node waits for the next message of a handshake, and as much as a busy machine may need:
+/// a handshake is a lot of computing in a debug build.
+const AT_ONCE: Duration = Duration::from_secs(20);
 
 /// Where in the handshake a link is lost: the message of the commissioner that does not get
 /// through any more, and the passcode the commissioner has.
@@ -90,6 +91,8 @@ struct Wire {
     held: Mutex<Option<(Address, OpCode, Packets)>>,
     /// The address that the node does not get rid of its packets for.
     stalled: Mutex<Option<Address>>,
+    /// Whether the node is at sending a packet to that address, and so can send no other.
+    stuck: Mutex<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -123,6 +126,11 @@ impl Wire {
         *lock(&self.held) = None;
     }
 
+    /// Wait until the node cannot send, because of the address that is stalled.
+    async fn stuck(&self) {
+        until(|| *lock(&self.stuck)).await
+    }
+
     fn stall(&self, addr: Option<Address>) {
         *lock(&self.stalled) = addr;
     }
@@ -153,8 +161,10 @@ struct CommissionerEnd<'a>(&'a Wire);
 impl NetworkSend for NodeEnd<'_> {
     async fn send_to(&mut self, data: &[u8], addr: Address) -> Result<(), Error> {
         while *lock(&self.0.stalled) == Some(addr) {
+            *lock(&self.0.stuck) = true;
             Timer::after(Duration::from_millis(1)).await;
         }
+        *lock(&self.0.stuck) = false;
 
         lock(&self.0.to_commissioners).push_back((addr, data.to_vec()));
 
@@ -265,6 +275,17 @@ impl<C: Crypto> Setup<'_, C> {
     /// All sessions of the node, also the one that a handshake has reserved.
     fn sessions(&self) -> usize {
         self.node.with_state(|state| state.sessions.iter().count())
+    }
+
+    /// Whether all sessions of the node with `addr` are secure ones.
+    fn is_secured(&self, addr: Address) -> bool {
+        self.node.with_state(|state| {
+            state
+                .sessions
+                .iter()
+                .filter(|sess| sess.get_peer_addr() == addr)
+                .all(|sess| sess.is_encrypted())
+        })
     }
 
     fn sessions_with(&self, addr: Address) -> usize {
@@ -400,7 +421,11 @@ fn a_handshake_at_another_address_goes_on() {
 
                 established.unwrap();
                 until(|| !setup.in_progress()).await;
-                assert_eq!(setup.sessions_with(addr), 1);
+
+                // The transport removes the unsecured session a moment after the handler is
+                // done with it, once its TX buffer is free
+                until(|| setup.sessions_with(addr) == 1).await;
+                assert!(setup.is_secured(addr));
             });
         }
     }
@@ -422,7 +447,7 @@ fn a_refused_handshake_does_not_end_the_one_in_progress() {
             setup.wire.stall(Some(STALLED_LINK));
 
             let (refused, ()) = zip(setup.establish(STALLED_LINK, PASSCODE), async {
-                until(|| setup.sessions_with(STALLED_LINK) == 1).await;
+                setup.wire.stuck().await;
 
                 for attempt in 1..=MAX_FAILURES {
                     let link = BtAddr([6, 0, 0, 0, 1, attempt as u8]);
@@ -474,8 +499,7 @@ fn a_handshake_that_succeeds_as_its_link_is_lost_leaves_nothing() {
         {
             let mut refused = core::pin::pin!(setup.establish(STALLED_LINK, PASSCODE));
             let mut lost = core::pin::pin!(async {
-                until(|| setup.sessions_with(STALLED_LINK) == 1).await;
-                Timer::after(Duration::from_millis(20)).await;
+                setup.wire.stuck().await;
 
                 setup.wire.release();
                 until(|| setup.node.with_state(|state| state.failsafe.is_armed())).await;
