@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2025-2026 Project CHIP Authors
+ *    Copyright (c) 2025-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -406,7 +406,7 @@ impl BuiltinMdns {
                 let (len, addr) = recv.recv_from(rx_buf).await?;
                 let packet = &rx_buf[..len];
 
-                if deposit(packet, host, ipv6_interface, &[node]) {
+                if deposit(packet, host, ipv6_interface, &[node]) || !is_readable(packet, addr) {
                     continue;
                 }
 
@@ -947,7 +947,9 @@ impl<'a, const N: usize> SharedBuiltinMdnsTurn<'_, 'a, N> {
                 let (len, addr) = recv.recv_from(rx_buf).await?;
                 let packet = &rx_buf[..len];
 
-                if deposit(packet, host, ipv6_interface, &deposit_nodes) {
+                if deposit(packet, host, ipv6_interface, &deposit_nodes)
+                    || !is_readable(packet, addr)
+                {
                     continue;
                 }
 
@@ -1148,6 +1150,27 @@ where
     Ok(())
 }
 
+/// Whether the header and all the questions of the query `packet` from `addr`
+/// can be read.
+///
+/// Checked once per packet, before it is answered for each service: a packet
+/// which cannot be read is a fault of its sender, not of this responder, and so
+/// is only worth a single `debug` line.
+fn is_readable(packet: &[u8], addr: Address) -> bool {
+    let readable = Message::from_octets(packet)
+        .is_ok_and(|message| message.question().all(|question| question.is_ok()));
+
+    if !readable {
+        debug!(
+            "Ignoring an unreadable mDNS query of {} bytes from {}",
+            packet.len(),
+            addr
+        );
+    }
+
+    readable
+}
+
 /// Deposit `packet` into the in-flight resolve and browse requests of `nodes`
 /// if it is a response, and return whether it is.
 ///
@@ -1332,6 +1355,305 @@ mod tests {
 
     const HOST_IPV4: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
 
+    /// What is logged about packets which cannot be read
+    #[cfg(feature = "log")]
+    mod unreadable {
+        use super::*;
+
+        use std::collections::VecDeque;
+        use std::string::String;
+
+        use crate::network::mdns::builtin::BuiltinMdns;
+
+        /// Packets whose questions cannot be read
+        const UNREADABLE: &[&[u8]] = &[
+            // Shorter than a DNS header
+            b"hello",
+            // Not DNS at all
+            b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n",
+            // Announces a question which is not there
+            &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            // A compression pointer to itself
+            &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 12, 0, 12, 0, 1],
+            // A label of a reserved type
+            &[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 12, 0, 1],
+            // A first question which is fine, and a second one which is cut off
+            &[
+                0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 12, 0, 1, 5, b'a',
+            ],
+        ];
+
+        /// The ID of [`QUERY`]
+        const QUERY_ID: u16 = 0x1234;
+
+        /// A query for `_matterc._udp.local. PTR`
+        const QUERY: &[u8] =
+            b"\x12\x34\0\0\0\x01\0\0\0\0\0\0\x08_matterc\x04_udp\x05local\0\0\x0c\0\x01";
+
+        /// The first of the source ports of [`UNREADABLE`]
+        const UNREADABLE_PORT: u16 = 40000;
+
+        /// An unreadable packet is not answered, and is logged once at `debug`,
+        /// not once per service. A query after it is answered for each service.
+        #[test]
+        fn unreadable_query_is_judged_once() {
+            if !in_own_process("unreadable_query_is_judged_once") {
+                return;
+            }
+
+            let logger = capture_log();
+
+            let mut node = TestNode::new(1, 5540);
+            node.more = Mutex::new(std::vec![101, 201]);
+            let net = Loopback::new();
+            let script = Script::new(&net, 3);
+            let mut mdns = BuiltinMdns::new();
+
+            let host = Host {
+                hostname: "TESTHOST",
+                ip: HOST_IPV4,
+                ipv6: &[],
+            };
+
+            block_on(async {
+                let run = pin!(mdns.run(
+                    &net,
+                    &script,
+                    &host,
+                    Some(HOST_IPV4),
+                    None,
+                    &node,
+                    test_only_crypto(),
+                ));
+
+                match select(run, pin!(wait_answers(&net, 3))).await {
+                    Either::First(result) => panic!("The responder quit: {result:?}"),
+                    Either::Second(()) => (),
+                }
+            });
+
+            assert_judged_once(logger);
+        }
+
+        /// As [`unreadable_query_is_judged_once`], with several nodes on one responder
+        #[test]
+        fn unreadable_query_is_judged_once_for_all_nodes() {
+            if !in_own_process("unreadable_query_is_judged_once_for_all_nodes") {
+                return;
+            }
+
+            let logger = capture_log();
+
+            let mut nodes = [TestNode::new(1, 5540), TestNode::new(2, 5541)];
+            for node in &mut nodes {
+                node.more = Mutex::new(std::vec![101, 201]);
+            }
+
+            let net = Loopback::new();
+            let (script_1, script_2) = (Script::new(&net, 6), Script::new(&net, 6));
+            let mdns = SharedBuiltinMdns::<2>::new();
+
+            let host = Host {
+                hostname: "TESTHOST",
+                ip: HOST_IPV4,
+                ipv6: &[],
+            };
+
+            block_on(async {
+                let run_1 = pin!(mdns.run(
+                    &net,
+                    &script_1,
+                    &host,
+                    Some(HOST_IPV4),
+                    None,
+                    &nodes[0],
+                    test_only_crypto(),
+                ));
+                let run_2 = pin!(mdns.run(
+                    &net,
+                    &script_2,
+                    &host,
+                    Some(HOST_IPV4),
+                    None,
+                    &nodes[1],
+                    test_only_crypto(),
+                ));
+
+                match select3(run_1, run_2, pin!(wait_answers(&net, 6))).await {
+                    Either3::First(result) | Either3::Second(result) => {
+                        panic!("A responder quit: {result:?}")
+                    }
+                    Either3::Third(()) => (),
+                }
+            });
+
+            assert_judged_once(logger);
+        }
+
+        /// The socket that a querier sends to: every packet of [`UNREADABLE`],
+        /// each from its own port, and then [`QUERY`], all of them once the
+        /// responder has sent its announcements
+        struct Script<'a> {
+            net: &'a Loopback,
+            announcements: usize,
+            queue: Mutex<VecDeque<(&'static [u8], u16)>>,
+        }
+
+        impl<'a> Script<'a> {
+            fn new(net: &'a Loopback, services: usize) -> Self {
+                let unreadable = UNREADABLE.iter().copied().zip(UNREADABLE_PORT..);
+
+                Self {
+                    net,
+                    // Each service is announced twice
+                    announcements: 2 * services,
+                    queue: Mutex::new(unreadable.chain([(QUERY, 50000)]).collect()),
+                }
+            }
+        }
+
+        impl NetworkReceive for &Script<'_> {
+            async fn wait_available(&mut self) -> Result<(), Error> {
+                let announcements = self.announcements;
+                wait_sent(self.net, |sent| sent.len() >= announcements).await;
+
+                if self.queue.lock(|queue| queue.is_empty()) {
+                    core::future::pending::<()>().await;
+                }
+
+                Ok(())
+            }
+
+            async fn recv_from(&mut self, buffer: &mut [u8]) -> Result<(usize, Address), Error> {
+                self.wait_available().await?;
+
+                let (packet, port) = self.queue.lock(|queue| queue.pop_front()).unwrap();
+                buffer[..packet.len()].copy_from_slice(packet);
+
+                let from = SocketAddr::V4(SocketAddrV4::new(HOST_IPV4, port));
+
+                Ok((packet.len(), Address::Udp(from)))
+            }
+        }
+
+        /// Wait for the `services` answers to [`QUERY`], which comes after all of
+        /// [`UNREADABLE`]
+        async fn wait_answers(net: &Loopback, services: usize) {
+            wait_sent(net, |sent| {
+                sent.iter().filter(|packet| answers_query(packet)).count() >= services
+            })
+            .await;
+
+            // Nothing but the answers to `QUERY` replied to a query
+            net.sent.lock(|sent| {
+                let replies = sent
+                    .iter()
+                    .filter(|packet| {
+                        Message::from_octets(packet.as_slice())
+                            .is_ok_and(|message| message.header().id() != 0)
+                    })
+                    .count();
+
+                assert_eq!(replies, services);
+            });
+        }
+
+        /// Whether `packet` is a reply to [`QUERY`] with answers
+        fn answers_query(packet: &[u8]) -> bool {
+            Message::from_octets(packet).is_ok_and(|message| {
+                message.header().id() == QUERY_ID && message.header_counts().ancount() > 0
+            })
+        }
+
+        /// Whether this is the process of its own for the test `name`; if not, run
+        /// the test in one.
+        ///
+        /// The logger is global to a process, so a test which reads the log needs
+        /// one with no other test in it.
+        fn in_own_process(name: &str) -> bool {
+            const VAR: &str = "RS_MATTER_TEST_OWN_PROCESS";
+
+            if std::env::var_os(VAR).is_some() {
+                return true;
+            }
+
+            let path = std::format!("{}::{name}", module_path!());
+            // The test harness names tests without the crate name
+            let (_, path) = path.split_once("::").unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", path, "--nocapture"])
+                .env(VAR, "1")
+                .output()
+                .unwrap();
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            false
+        }
+
+        /// The records logged at `debug` or above
+        struct Capture(std::sync::Mutex<Vec<(log::Level, String)>>);
+
+        impl log::Log for Capture {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Debug
+            }
+
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((record.level(), std::format!("{}", record.args())));
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        fn capture_log() -> &'static Capture {
+            static CAPTURE: Capture = Capture(std::sync::Mutex::new(Vec::new()));
+
+            log::set_logger(&CAPTURE).unwrap();
+            log::set_max_level(log::LevelFilter::Debug);
+
+            &CAPTURE
+        }
+
+        /// Assert that each packet of [`UNREADABLE`] was logged by one `debug` line
+        /// with its length and sender, and that nothing was warned about
+        fn assert_judged_once(logger: &Capture) {
+            let records = logger.0.lock().unwrap();
+
+            for (port, packet) in (UNREADABLE_PORT..).zip(UNREADABLE) {
+                let sender = std::format!("{HOST_IPV4}:{port}");
+                let lines = records
+                    .iter()
+                    .filter(|(_, line)| line.contains(&sender))
+                    .collect::<Vec<_>>();
+
+                let expected = std::format!(
+                    "Ignoring an unreadable mDNS query of {} bytes from UDP {sender}",
+                    packet.len()
+                );
+
+                assert_eq!(lines, [&(log::Level::Debug, expected)]);
+            }
+
+            assert!(
+                records.iter().all(|(level, _)| *level > log::Level::Warn),
+                "{records:?}"
+            );
+        }
+    }
+
     /// A node open for commissioning, on its own port
     struct TestNode {
         transport: Transport,
@@ -1340,6 +1662,8 @@ mod tests {
         port: u16,
         /// Whether the node publishes its service
         live: Mutex<bool>,
+        /// The ids of the services published next to it
+        more: Mutex<Vec<u64>>,
         #[cfg(feature = "groups")]
         groupcast_testing: crate::groupcast::TestingBridge,
     }
@@ -1352,6 +1676,7 @@ mod tests {
                 id,
                 port,
                 live: Mutex::new(true),
+                more: Mutex::new(Vec::new()),
                 #[cfg(feature = "groups")]
                 groupcast_testing: crate::groupcast::TestingBridge::new(),
             }
@@ -1376,11 +1701,15 @@ mod tests {
                 return Ok(());
             }
 
-            f(MatterLocalService::Commissionable {
-                id: self.id,
-                discriminator: 3840,
-                enhanced: false,
-            })
+            for id in core::iter::once(self.id).chain(self.more.lock(|more| more.clone())) {
+                f(MatterLocalService::Commissionable {
+                    id,
+                    discriminator: 3840,
+                    enhanced: false,
+                })?;
+            }
+
+            Ok(())
         }
 
         fn dev_det(&self) -> &BasicInfoConfig<'static> {
