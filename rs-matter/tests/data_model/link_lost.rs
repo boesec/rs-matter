@@ -150,35 +150,38 @@ fn an_abandoned_attempt_makes_room_at_once() {
     .unwrap()
 }
 
-/// A PASE handshake keeps its session: the node counts one that breaks off as a failed attempt
-/// of the commissioning window, and losing the link must not be a way around that.
+/// The unsecured session of a handshake goes with its link, and only with its own.
 #[test]
-fn a_handshake_keeps_its_session() {
+fn a_handshake_loses_its_session_with_its_link() {
     init_env_logger();
 
     let im = new_default_runner();
-    let addr = Address::Btp(LINK);
 
-    let mut session =
-        ReservedSession::reserve_now(im.matter.transport(), test_only_crypto()).unwrap();
-    session
-        .update(
-            0,
-            0,
-            0,
-            0,
-            addr,
-            SessionMode::PlainText,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    session.complete();
+    for addr in [Address::Btp(LINK), Address::Btp(NEXT_LINK), ON_NETWORK] {
+        let mut session =
+            ReservedSession::reserve_now(im.matter.transport(), test_only_crypto()).unwrap();
+        session
+            .update(
+                0,
+                0,
+                0,
+                0,
+                addr,
+                SessionMode::PlainText,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        session.complete();
+    }
 
     im.matter.link_lost(LINK, false);
-    assert_eq!(sessions_with(&im.matter, addr), 1);
+
+    assert_eq!(sessions_with(&im.matter, Address::Btp(LINK)), 0);
+    assert_eq!(sessions_with(&im.matter, Address::Btp(NEXT_LINK)), 1);
+    assert_eq!(sessions_with(&im.matter, ON_NETWORK), 1);
 }
 
 /// As long as another PASE session may use the fail-safe, it stays.

@@ -229,11 +229,21 @@ impl ExchangeId {
         &self,
         transport: &'a Transport,
     ) -> Result<TxMessage<'a>, Error> {
-        self.check_session(transport)?;
+        let mut packet = loop {
+            let mut session_removed = pin!(transport.wait_session_removed());
 
-        let mut packet = transport
-            .get_if_tx(|packet| packet.buf.is_empty() || self.check_session(transport).is_err())
-            .await;
+            self.check_session(transport)?;
+
+            let mut slot = pin!(transport.get_if_tx(
+                |packet| packet.buf.is_empty() || self.check_session(transport).is_err()
+            ));
+
+            // The network may hold the buffer for long, so do not count on the buffer
+            // to tell that our session is gone
+            if let Either::First(packet) = select(&mut slot, &mut session_removed).await {
+                break packet;
+            }
+        };
 
         // Taken because our session is gone: the slot may still hold someone
         // else's unsent packet, so leave it in place.
@@ -2168,5 +2178,51 @@ mod tests {
 
         let packet = transport.rx.try_lock().ok().unwrap();
         assert_eq!(&packet.buf[..], &[1, 2, 3]);
+    }
+
+    /// An exchange whose session goes while the network holds the TX buffer does not
+    /// wait for the buffer, whether it is about to send or waits for an acknowledgement.
+    #[test]
+    fn test_send_after_session_removal_does_not_wait_for_the_network() {
+        use core::future::Future;
+        use core::task::{Context, Poll, Waker};
+
+        let crypto = test_only_crypto();
+        let peer = network::Address::Udp(([192, 0, 2, 1], 5540).into());
+
+        for sent in [false, true] {
+            let transport = Transport::new(None);
+
+            let mut exchange =
+                block_on(Exchange::initiate_plaintext(&transport, &crypto, peer)).unwrap();
+            let other = block_on(Exchange::initiate_plaintext(&transport, &crypto, peer)).unwrap();
+            let session_id = exchange.id().session_id();
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut send = pin!(exchange.send(sc::OpCode::PBKDFParamRequest, &[1]));
+
+            if sent {
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+            }
+
+            // As the transport does while it sends
+            let tx = transport.tx.try_lock().ok().unwrap();
+
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+
+            // The session of another exchange is none of its business
+            transport.with_sessions(|sessions| sessions.remove(other.id().session_id()));
+            transport.notify_session_removed();
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+
+            transport.with_sessions(|sessions| sessions.remove(session_id));
+            transport.notify_session_removed();
+            assert!(matches!(
+                send.as_mut().poll(&mut cx),
+                Poll::Ready(Err(err)) if err.code() == ErrorCode::NoSession
+            ));
+
+            drop(tx);
+        }
     }
 }

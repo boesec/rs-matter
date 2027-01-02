@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* Fix: a PASE handshake ends at once when its session is removed, e.g. by `Matter::link_lost` with the BLE link it ran over, and counts as one failed attempt of the commissioning window. The node used to wait for the next message for about half a minute, and told the next commissioner that it is busy. A handshake whose TCP connection was closed was not counted, and kept the next one out for up to a minute
+  * `Matter::link_lost` removes the unsecured sessions of the link as well
+  * Fix: a commissioner that is refused because of the handshake of another one is not counted as a failed attempt, and does not end that handshake, if the answer does not get through
+  * Breaking: `Pase::record_pake_failure` takes the exchange of the handshake. New: `Pase::end_handshake`
 * Fix: a `CloseSession` for the passcode session that armed the fail-safe ends it at once, also after `AddNOC`, so the next commissioner can start (Matter Core specification, section 5.5). New: `FailSafe::end_with_session` and `TransportHost::session_closed_by_peer`. `FailSafe::arm_over` takes the unique id of the session
 * New: the `max-group-keys-per-fabric-8`, `-16` and `-32` features, for a controller that gives every group a key set of its own. A key set takes 88 bytes of `Matter` in every fabric, and up to 105 bytes in the BLOB of its fabric
 * New: a group message is sent with header privacy (the `P` flag): `Exchange::initiate_group` obfuscates the Message Counter, the Source Node ID and the Group ID of its message, as the Matter SDK and matter.js do for every group message. `Exchange::initiate_group_with` has the choice, for members that do not read such messages

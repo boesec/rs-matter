@@ -420,14 +420,26 @@ impl Pase {
         Ok(())
     }
 
+    /// Take note that the handshake on `exch_id` is over, so that the next one
+    /// can start. A handshake on another exchange stays in progress.
+    pub fn end_handshake(&mut self, exch_id: ExchangeId) {
+        if self
+            .session_timeout
+            .as_ref()
+            .is_some_and(|handshake| handshake.exch_id == exch_id)
+        {
+            self.session_timeout = None;
+        }
+    }
+
     /// Record a failed PAKE handshake against the currently-open
     /// commissioning window, and revoke the window if the limit is reached.
     ///
     /// Per Matter Core spec, after 20 unsuccessful PAKE
     /// attempts the device SHALL revoke the open commissioning window.
     ///
-    /// Also clears the in-progress PASE establishment timeout so that the
-    /// next handshake attempt is not rejected as "another session in
+    /// Also ends the handshake on `exch_id` (see [`Self::end_handshake`]), so
+    /// that the next handshake attempt is not rejected as "another session in
     /// progress" — without this, only the first wrong-passcode attempt would
     /// be counted because subsequent attempts would be short-circuited at the
     /// session-timeout gate.
@@ -435,12 +447,13 @@ impl Pase {
     /// Has no effect on the failure counter if no window is open.
     pub fn record_pake_failure(
         &mut self,
+        exch_id: ExchangeId,
         notify_mdns: impl FnMut(),
         notify_change: impl FnMut(EndptId, ClusterId),
     ) -> Result<(), Error> {
         const MAX_PAKE_FAILURES: u8 = 20;
 
-        self.session_timeout = None;
+        self.end_handshake(exch_id);
 
         let revoke = if let Some(window) = self.comm_window.as_opt_mut() {
             window.pake_failures = window.pake_failures.saturating_add(1);
@@ -606,9 +619,10 @@ mod tests {
     use rs_matter_node_core::test_device::TEST_DEV_COMM;
 
     use crate::pairing::{DevCommData, VerifierCommData};
+    use crate::transport::exchange::ExchangeId;
     use crate::utils::timers::{Duration, Instant};
 
-    use super::{CommWindowType, Pase};
+    use super::{CommWindowType, Pase, SessionEstTimeout};
 
     #[test]
     fn expires_at_follows_the_open_window() {
@@ -622,6 +636,24 @@ mod tests {
         let expires_at = pase.comm_window_expires_at().unwrap();
         assert!(expires_at >= before + Duration::from_secs(180));
         assert!(expires_at <= Instant::now() + Duration::from_secs(180));
+    }
+
+    /// A handshake that fails leaves the one of another commissioner in progress.
+    #[test]
+    fn a_failure_ends_only_its_own_handshake() {
+        let (own, other) = (ExchangeId::new(1, 0), ExchangeId::new(2, 0));
+
+        let mut pase = Pase::new();
+        pase.open_basic_comm_window(1, &TEST_DEV_COMM, &[0x11; 16], 180, None, || {}, |_, _| {})
+            .unwrap();
+        pase.session_timeout = Some(SessionEstTimeout::new(own));
+
+        pase.record_pake_failure(other, || {}, |_, _| {}).unwrap();
+        assert!(pase.session_timeout.is_some());
+
+        pase.record_pake_failure(own, || {}, |_, _| {}).unwrap();
+        assert!(pase.session_timeout.is_none());
+        assert_eq!(pase.comm_window().unwrap().pake_failures, 2);
     }
 
     #[test]
