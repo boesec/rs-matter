@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2023-2026 Project CHIP Authors
+ *    Copyright (c) 2023-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -730,7 +730,7 @@ mod tests {
     use crate::network::mdns::MdnsLocalService;
     use crate::utils::storage::Vec;
 
-    use super::Host;
+    use super::{Host, RespondMode};
 
     /// A test fixture for a service, holding subtypes and TXT records as slices.
     /// At "use" time, converted to a `MdnsLocalService` with iterator-typed fields.
@@ -1127,6 +1127,96 @@ mod tests {
     /// RFC 6762 §6.7: legacy unicast resolver — query from non-5353 source port.
     /// Response must echo the question section, reuse the query's transaction ID,
     /// cap TTLs at 10s, omit the cache-flush bit, and indicate Unicast mode.
+    /// Queries that a legacy resolver may well send, beyond a single plain
+    /// question, are all read and answered.
+    #[test]
+    fn test_legacy_unicast_query_forms() {
+        /// `_matterc._udp.local.`, 21 octets, at offset 12 of the message
+        const NAME: &[u8] = b"\x08_matterc\x04_udp\x05local\0";
+        const PTR_IN: &[u8] = &[0, 12, 0, 1];
+
+        fn query(qdcount: u16, arcount: u16, parts: &[&[u8]]) -> std::vec::Vec<u8> {
+            let mut data = std::vec![0x12, 0x34, 0x01, 0x00];
+            for count in [qdcount, 0, 0, arcount] {
+                data.extend_from_slice(&count.to_be_bytes());
+            }
+            for part in parts {
+                data.extend_from_slice(part);
+            }
+            data
+        }
+
+        let queries = [
+            // The name of the second question is compressed
+            query(2, 0, &[NAME, PTR_IN, b"\x05_L840\x04_sub\xC0\x0C", PTR_IN]),
+            // The second question is a pointer to the first name and nothing else
+            query(2, 0, &[NAME, PTR_IN, b"\xC0\x0C", PTR_IN]),
+            // EDNS: an OPT record with a payload size and a cookie option
+            query(
+                1,
+                1,
+                &[
+                    NAME,
+                    PTR_IN,
+                    &[0, 0, 41, 0x10, 0x00, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8],
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                ],
+            ),
+            // The unicast-response (QU) bit in the class
+            query(1, 0, &[NAME, &[0, 12, 0x80, 1]]),
+            // Another question first, with a name of unusual characters
+            query(
+                2,
+                0,
+                &[
+                    b"\x0eJ\xc3\xb6rg's .Phone\x02\0\xff\x05local\0",
+                    &[0, 255, 0, 1],
+                    NAME,
+                    PTR_IN,
+                ],
+            ),
+            // Octets after the last question
+            query(1, 0, &[NAME, PTR_IN, &[0xde, 0xad, 0xbe, 0xef]]),
+        ];
+
+        let host = Host {
+            hostname: "foo",
+            ip: Ipv4Addr::new(192, 168, 0, 1),
+            ipv6: &[],
+        };
+        let service = TestService {
+            name: "bar",
+            service: "_matterc",
+            protocol: "_udp",
+            service_protocol: "_matterc._udp",
+            port: 1234,
+            service_subtypes: &["_L840"],
+            txt_kvs: &[("D", "840")],
+        };
+
+        for (index, data) in queries.iter().enumerate() {
+            let mut buf = [0u8; 1500];
+            let (len, mode) = host
+                .respond(&service.as_service(), data, &mut buf, 60, true)
+                .unwrap_or_else(|err| panic!("Query {index} was refused: {err}"));
+
+            assert_eq!(mode, RespondMode::Unicast, "query {index}");
+
+            let reply = Message::from_octets(&buf[..len]).unwrap();
+            assert_eq!(reply.header().id(), 0x1234, "query {index}");
+            assert_eq!(
+                reply.header_counts().qdcount(),
+                u16::from_be_bytes([data[4], data[5]]),
+                "query {index}"
+            );
+            assert!(reply.header_counts().ancount() > 0, "query {index}");
+            assert!(
+                reply.question().all(|question| question.is_ok()),
+                "query {index}"
+            );
+        }
+    }
+
     #[test]
     fn test_legacy_unicast_response() {
         use domain::base::Question as DnsQuestion;
