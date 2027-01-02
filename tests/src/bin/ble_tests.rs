@@ -508,6 +508,10 @@ impl NetCtl for DeferredNetCtl<'_> {
         self.ctl.thread_version()
     }
 
+    fn should_retry_connect(&self) -> bool {
+        self.ctl.should_retry_connect()
+    }
+
     async fn scan<F>(&self, network: Option<&[u8]>, f: F) -> Result<(), NetCtlError>
     where
         F: FnMut(&NetworkScanInfo) -> Result<(), Error> + MaybeSend,
