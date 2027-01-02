@@ -166,6 +166,13 @@ where
             Self::Operational(q) => q.may_have_network(),
         }
     }
+
+    fn should_retry_connect(&self) -> bool {
+        match self {
+            Self::Commissioning(_) => true,
+            Self::Operational(q) => q.should_retry_connect(),
+        }
+    }
 }
 
 impl<Q> NetChangeNotif for WirelessNetCtl<'_, Q>

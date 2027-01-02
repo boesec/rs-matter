@@ -367,6 +367,10 @@ where
     fn may_have_network(&self) -> bool {
         dispatch!(self, ctl => ctl.may_have_network())
     }
+
+    fn should_retry_connect(&self) -> bool {
+        dispatch!(self, ctl => ctl.should_retry_connect())
+    }
 }
 
 impl<W, T> NetChangeNotif for AnyNetCtl<'_, W, T>

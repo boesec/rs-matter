@@ -22,6 +22,7 @@ mod attributes;
 mod aux_acl;
 mod commands;
 mod commissioning_window;
+mod connect_network;
 mod events;
 mod failsafe;
 mod failsafe_expiry;

@@ -472,6 +472,7 @@ pub trait NetCtl: MaybeSendSync {
     ///
     /// This is a single attempt: the caller retries a failed one (see `connect_with_retries`), so
     /// the implementation needs no retries of its own. It should still end in a bounded time.
+    /// `ConnectNetwork` retries only if `should_retry_connect` says so.
     /// `ConnectNetwork` also cancels an attempt still running after `connect_max_time_seconds`,
     /// so the implementation has to be cancel-safe.
     ///
@@ -491,6 +492,17 @@ pub trait NetCtl: MaybeSendSync {
     ///
     /// Default implementation returns `true`, for a controller that does not know
     fn may_have_network(&self) -> bool {
+        true
+    }
+
+    /// Return whether `ConnectNetwork` should repeat a `connect` that failed.
+    ///
+    /// `false` answers the commissioner with the first failure, for a controller whose one
+    /// attempt already waits and tries as often as it makes sense. The wireless manager, which
+    /// reconnects to a stored network, is not concerned.
+    ///
+    /// Default implementation returns `true`
+    fn should_retry_connect(&self) -> bool {
         true
     }
 }
@@ -543,6 +555,10 @@ where
 
     fn may_have_network(&self) -> bool {
         (*self).may_have_network()
+    }
+
+    fn should_retry_connect(&self) -> bool {
+        (*self).should_retry_connect()
     }
 }
 
@@ -1677,9 +1693,12 @@ where
                 .matter
                 .with_state(|state| state.failsafe.connect_started());
 
-            let result =
-                connect_with_retries(&self.net_ctl, &creds, CONNECT_NETWORK_DELAYS_MS, timeout_ms)
-                    .await;
+            let delays_ms = if self.net_ctl.should_retry_connect() {
+                CONNECT_NETWORK_DELAYS_MS
+            } else {
+                &[]
+            };
+            let result = connect_with_retries(&self.net_ctl, &creds, delays_ms, timeout_ms).await;
 
             if result.is_err() && !self.net_ctl.may_have_network() {
                 self.matter.connect_failed(id);

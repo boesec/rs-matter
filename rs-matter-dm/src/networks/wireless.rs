@@ -997,6 +997,10 @@ where
     fn may_have_network(&self) -> bool {
         self.net_ctl.may_have_network()
     }
+
+    fn should_retry_connect(&self) -> bool {
+        self.net_ctl.should_retry_connect()
+    }
 }
 
 impl<T> net_comm::NetCtlStatus for NetCtlWithStatusImpl<'_, T>
