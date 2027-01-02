@@ -58,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * New: `FabricPersist::store_changed`, `Fabrics::reload`, `Persist::store_tlv_fitting` and `Persist::kv`; `MemKv::with_buf_len` and `MemKvBlobStore::get` for tests
 * Fix: `TLVElement::u8`, `u16`, `u32`, `i8`, `i16` and `i32` read an integer of any encoded width whose value fits, so a peer that uses more octets than needed is understood. A value that does not fit stays a `TypeMismatch`
 * New: `Matter::link_lost` tells the node that the BLE connection of a commissioner is gone for good. Its secure sessions are removed, and the fail-safe it armed over PASE on that link expires at once, unless the commissioner has added its NOC and can go on over the network. An abandoned attempt kept the next commissioner out until its time had run out. The BLE drivers of rs-matter do not call it
-  * New: `FailSafe::arm_over`, `FailSafe::set_connect_requested` and `FailSafe::end_with_link`
+  * New: `FailSafe::arm_over`, `FailSafe::connect_started`, `FailSafe::connect_failed` and `FailSafe::end_with_link`
+  * New: `Matter::connect_failed`, and `NetCtl::may_have_network` (`true` by default), which a network controller implements to say that a failed `ConnectNetwork` has left the node without a network. Then the fail-safe of a commissioner that has lost its BLE link expires at once too, also when the link was lost first
 * Breaking: `rs-matter-stack`'s `Options::reports` takes a `ReportDataHandler` for the reports of the node's own subscriptions; `RunOptions` has a `Reports` type, which `into_parts` returns (#726)
 * Fix: `AddOrUpdateWiFiNetwork` answers `CONSTRAINT_ERROR` for an SSID or credentials of an invalid length (#724)
 * Fix: `AddOrUpdateThreadNetwork` answers `OutOfRange` for a dataset that is malformed or lacks the channel, PAN ID, extended PAN ID or network key, and `CONSTRAINT_ERROR` for one over 254 bytes. The `Thread` store refuses such a dataset too (#724)

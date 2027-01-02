@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -156,6 +156,14 @@ where
             // Matches the former `NoopWirelessNetCtl::connect`.
             Self::Commissioning(net_type) => Ok(net_type.check_creds(creds)?),
             Self::Operational(q) => q.connect(creds).await,
+        }
+    }
+
+    fn may_have_network(&self) -> bool {
+        match self {
+            // The radio is not up, and the credentials were refused
+            Self::Commissioning(_) => false,
+            Self::Operational(q) => q.may_have_network(),
         }
     }
 }

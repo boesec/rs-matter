@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2025-2026 Project CHIP Authors
+ *    Copyright (c) 2025-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -992,6 +992,10 @@ where
         let result = self.net_ctl.connect(creds).await;
 
         NetCtlState::update_with_mutex(self.state, Some(network_id), result)
+    }
+
+    fn may_have_network(&self) -> bool {
+        self.net_ctl.may_have_network()
     }
 }
 

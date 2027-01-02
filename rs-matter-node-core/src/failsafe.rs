@@ -173,6 +173,11 @@ bitflags! {
 /// What a BLE link is told apart by: the address of its peer, `BtAddr`.
 pub type LinkId = [u8; 6];
 
+/// Tells the attempts of a node to connect to a network apart, also those of different
+/// fail-safe contexts. See [`FailSafe::connect_started`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectId(u32);
+
 #[derive(PartialEq)]
 pub struct ArmedCtx {
     armed_at: Instant,
@@ -185,8 +190,11 @@ pub struct ArmedCtx {
     /// The BLE link of the PASE session that armed the context last; `None` if
     /// it was armed over CASE or over the network.
     armed_over: Option<LinkId>,
-    /// Whether the node was told to connect to a network in this context
-    connect_requested: bool,
+    /// The attempt to connect to a network that was last asked for in this context, while it
+    /// is under way and after it succeeded
+    connect: Option<ConnectId>,
+    /// Whether the link `armed_over` was lost during that attempt, or after it succeeded
+    link_lost: bool,
 }
 
 impl ArmedCtx {
@@ -201,7 +209,8 @@ impl ArmedCtx {
             fab_idx,
             flags,
             armed_over: None,
-            connect_requested: false,
+            connect: None,
+            link_lost: false,
         }
     }
 
@@ -270,6 +279,8 @@ pub struct FailSafe {
     root_ca: Vec<u8, { MAX_CERT_TLV_LEN }>,
     breadcrumb: u64,
     max_cumulative_secs: u16,
+    /// How many attempts to connect to a network there were, for [`ConnectId`]
+    connects: u32,
 }
 
 impl FailSafe {
@@ -281,6 +292,7 @@ impl FailSafe {
             root_ca: Vec::new(),
             breadcrumb: 0,
             max_cumulative_secs: DEFAULT_FAILSAFE_MAX_CUMULATIVE_SECS,
+            connects: 0,
         }
     }
 
@@ -290,7 +302,8 @@ impl FailSafe {
             secret_key <- CanonPkcSecretKey::init(),
             root_ca <- Vec::init(),
             breadcrumb: 0,
-            max_cumulative_secs: DEFAULT_FAILSAFE_MAX_CUMULATIVE_SECS
+            max_cumulative_secs: DEFAULT_FAILSAFE_MAX_CUMULATIVE_SECS,
+            connects: 0
         })
     }
 
@@ -463,6 +476,7 @@ impl FailSafe {
             ctx.armed_at = Instant::now();
             ctx.timeout_secs = timeout_secs;
             ctx.armed_over = None;
+            ctx.link_lost = false;
             self.breadcrumb = breadcrumb;
         } else {
             // As per the spec, when timeout seconds is 0, we have to actually disarm
@@ -495,12 +509,50 @@ impl FailSafe {
         Ok(())
     }
 
-    /// Note that the node is told to connect to a network, so that the
-    /// commissioner can go on over that network once it has added its NOC.
-    pub fn set_connect_requested(&mut self) {
+    /// Note that the node begins to connect to a network on behalf of the commissioner, which
+    /// can go on over that network once it has added its NOC.
+    ///
+    /// The result names the attempt for [`Self::connect_failed`]. An attempt that
+    /// succeeds needs no further note.
+    pub fn connect_started(&mut self) -> ConnectId {
+        self.connects = self.connects.wrapping_add(1);
+        let id = ConnectId(self.connects);
+
         if let State::Armed(ctx) = &mut self.state {
-            ctx.connect_requested = true;
+            ctx.connect = Some(id);
+            // Whoever asks for it is there
+            ctx.link_lost = false;
         }
+
+        id
+    }
+
+    /// Note that the attempt `id` has failed for good, and that the node has no network:
+    /// the commissioner cannot go on without its link.
+    ///
+    /// If that link was lost in the meantime, the fail-safe expires now, as in
+    /// [`Self::end_with_link`], unless somebody else (`others`) can go on. Return
+    /// whether it does.
+    ///
+    /// An attempt that is not the last one of the armed context, e.g. one that outlived
+    /// its context, changes nothing.
+    pub fn connect_failed(&mut self, id: ConnectId, others: bool) -> bool {
+        let State::Armed(ctx) = &mut self.state else {
+            return false;
+        };
+
+        if ctx.connect != Some(id) {
+            return false;
+        }
+
+        ctx.connect = None;
+
+        let ends = ctx.link_lost && !others;
+        if ends {
+            ctx.cumulative_expires_at = Instant::now();
+        }
+
+        ends
     }
 
     /// Let the fail-safe expire now, because the BLE link `link` is
@@ -508,9 +560,10 @@ impl FailSafe {
     ///
     /// This is so if the fail-safe was last armed over PASE on that link,
     /// unless the commissioner has added its NOC and the node either has a
-    /// network (`has_network`) or was told to connect to one: then the
+    /// network (`has_network`), connects to one or did so: then the
     /// commissioner goes on with CASE over that network, and may have closed the
-    /// link on purpose.
+    /// link on purpose. If that attempt to connect fails later on, the fail-safe
+    /// expires then, see [`Self::connect_failed`].
     ///
     /// Return whether the fail-safe expires now. The rollback is left to the
     /// next [`Self::check_failsafe_timeout`], as for any other expiry.
@@ -523,7 +576,8 @@ impl FailSafe {
             return false;
         }
 
-        if ctx.flags.contains(NocFlags::ADD_NOC_RECVD) && (has_network || ctx.connect_requested) {
+        if ctx.flags.contains(NocFlags::ADD_NOC_RECVD) && (has_network || ctx.connect.is_some()) {
+            ctx.link_lost = true;
             return false;
         }
 
@@ -2549,7 +2603,7 @@ mod tests {
             let mut fabrics = Fabrics::new();
             let mut fs = armed_over(Some(LINK), &pase(0));
             if connect {
-                fs.set_connect_requested();
+                fs.connect_started();
             }
 
             assert_eq!(expired(&mut fs, &mut fabrics), None);
@@ -2585,7 +2639,7 @@ mod tests {
             let mut fs = armed_over(Some(LINK), &pase(0));
             let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
             if connect {
-                fs.set_connect_requested();
+                fs.connect_started();
             }
 
             // `arm_over` again keeps what the context knows
@@ -2643,6 +2697,109 @@ mod tests {
         assert!(!fs.end_with_link(LINK, false));
 
         assert!(!FailSafe::new().end_with_link(LINK, false));
+    }
+
+    /// A fail-safe armed over [`LINK`] by a commissioner that has added its NOC.
+    fn armed_with_noc(fabrics: &mut Fabrics) -> FailSafe {
+        let mut fs = armed_over(Some(LINK), &pase(0));
+        add_noc_flow(&test_only_crypto(), &mut fs, fabrics, 0xfab, 0x1234);
+        fs
+    }
+
+    #[test]
+    fn a_failed_connect_leaves_only_the_link() {
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_with_noc(&mut fabrics);
+
+        // The link is there: the commissioner can try another network
+        let id = fs.connect_started();
+        assert!(!fs.connect_failed(id, false));
+        assert_eq!(expired(&mut fs, &mut fabrics), None);
+
+        assert!(fs.end_with_link(LINK, false));
+        assert!(expired(&mut fs, &mut fabrics).is_some());
+    }
+
+    #[test]
+    fn a_connect_that_fails_after_the_link_ends_the_fail_safe() {
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_with_noc(&mut fabrics);
+
+        let id = fs.connect_started();
+        // The network that the node is about to lose again may be there for a moment
+        assert!(!fs.end_with_link(LINK, true));
+        assert_eq!(expired(&mut fs, &mut fabrics), None);
+
+        assert!(fs.connect_failed(id, false));
+        assert!(expired(&mut fs, &mut fabrics).is_some());
+    }
+
+    #[test]
+    fn another_connect_counts_again() {
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_with_noc(&mut fabrics);
+
+        let first = fs.connect_started();
+        assert!(!fs.connect_failed(first, false));
+        let second = fs.connect_started();
+        // The word of the first is not about the second
+        assert!(!fs.connect_failed(first, false));
+
+        assert!(!fs.end_with_link(LINK, false));
+        assert_eq!(expired(&mut fs, &mut fabrics), None);
+        assert!(fs.connect_failed(second, false));
+    }
+
+    #[test]
+    fn a_connect_that_fails_late_leaves_the_next_fail_safe() {
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_with_noc(&mut fabrics);
+
+        let late = fs.connect_started();
+        assert!(!fs.end_with_link(LINK, false));
+        // The time of the first runs out while its connect is still under way
+        fs.expire(
+            &mut fabrics,
+            || {},
+            MemKv::new(MemKvBlobStore::default()),
+            || {},
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(!fs.connect_failed(late, false));
+
+        // The next one is as far, and its link is lost too
+        fs.arm_over(Some(NEXT_LINK), 60, 1, &pase(0), false)
+            .unwrap();
+        add_noc_flow(&test_only_crypto(), &mut fs, &mut fabrics, 0xfab, 0x1234);
+        let id = fs.connect_started();
+        assert!(!fs.end_with_link(NEXT_LINK, false));
+
+        assert!(!fs.connect_failed(late, false));
+        assert_eq!(expired(&mut fs, &mut fabrics), None);
+        assert!(fs.connect_failed(id, false));
+    }
+
+    #[test]
+    fn a_connect_that_fails_ends_no_fail_safe_taken_on_by_others() {
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_with_noc(&mut fabrics);
+
+        let id = fs.connect_started();
+        assert!(!fs.end_with_link(LINK, false));
+        // The commissioner is back, over CASE
+        fs.arm_over(None, 60, 7, &case(1), false).unwrap();
+        assert!(!fs.connect_failed(id, false));
+
+        // ... or has a session and has not armed anew
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_with_noc(&mut fabrics);
+        let id = fs.connect_started();
+        assert!(!fs.end_with_link(LINK, false));
+        assert!(!fs.connect_failed(id, true));
+
+        assert_eq!(expired(&mut fs, &mut fabrics), None);
+        assert!(fs.is_armed());
     }
 
     /// The validity period does not count.
