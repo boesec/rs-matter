@@ -915,8 +915,11 @@ impl<'a> Matter<'a> {
 
     /// Take note that the BLE connection to the peer at `addr` is gone for good.
     ///
-    /// The address stands for the connection: the secure sessions with that peer
-    /// are removed. If the fail-safe was armed over PASE on that connection and its
+    /// The address stands for the connection: the sessions with that peer are removed.
+    /// A PASE handshake under way on it ends at once and counts as a failed attempt,
+    /// so that the next commissioner is not told that the node is busy.
+    ///
+    /// If the fail-safe was armed over PASE on that connection and its
     /// commissioner has no way to go on, the fail-safe expires now rather than at
     /// the end of its time, so that the next commissioner can start at once (see
     /// [`FailSafe::end_with_link`]). `has_network` tells whether the node can be
@@ -930,12 +933,11 @@ impl<'a> Matter<'a> {
     /// taken for the end of a new one of the same peer.
     pub fn link_lost(&self, addr: BtAddr, has_network: bool) {
         let (removed, ended) = self.with_state(|state| {
-            // Not the unsecured sessions: a PASE handshake that breaks off counts
-            // as a failed attempt once the node gives it up, and needs its
-            // session for that
-            let removed = state.sessions.remove_where(|sess| {
-                sess.is_encrypted() && sess.get_peer_addr() == Address::Btp(addr)
-            });
+            // The unsecured sessions as well: a handshake notices that its session is
+            // gone, whatever it waits for, and accounts for its failure itself
+            let removed = state
+                .sessions
+                .remove_where(|sess| sess.get_peer_addr() == Address::Btp(addr));
 
             let ended = !Self::has_fail_safe_session(state)
                 && state.failsafe.end_with_link(addr.0, has_network);

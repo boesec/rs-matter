@@ -89,9 +89,14 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
         // which is not a wrong-passcode attempt) return `Ok(true)` and
         // therefore are not counted.
         //
-        // We also unconditionally clear `session_timeout` so the next inbound
+        // We also clear the `session_timeout` of this handshake so the next inbound
         // PBKDFParamRequest isn't blocked by a stale "session in progress"
         // marker left behind by an aborted handshake.
+        //
+        // The session of the exchange may be gone by now, with the link it ran
+        // over. That must not keep the failure from being counted, or a wrong
+        // passcode followed by a disconnect would be free; so this does not go
+        // through `exchange.with_state`, which fails then.
         let pake_failed = matches!(result, Ok(false) | Err(_));
 
         if pake_failed {
@@ -99,8 +104,10 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
             let notify_change =
                 |endpt_id, cluster_id| self.notify.notify_cluster_changed(endpt_id, cluster_id);
 
-            let _ = exchange.with_state(self.matter, |state| {
-                state.pase.record_pake_failure(notify_mdns, notify_change)
+            let _ = self.matter.with_sc_state(|state| {
+                state
+                    .pase
+                    .record_pake_failure(exchange.id(), notify_mdns, notify_change)
             });
         }
 
@@ -126,7 +133,7 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
             .handle_pbkdfparamrequest(exchange, &mut session)
             .await?
         {
-            self.clear_session_timeout(exchange)?;
+            self.clear_session_timeout(exchange);
             return Ok(true);
         }
 
@@ -137,7 +144,7 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
         }
 
         if !self.handle_pasepake1(exchange).await? {
-            self.clear_session_timeout(exchange)?;
+            self.clear_session_timeout(exchange);
             return Ok(true);
         }
 
@@ -151,7 +158,7 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
 
         exchange.acknowledge().await?;
 
-        self.clear_session_timeout(exchange)?;
+        self.clear_session_timeout(exchange);
 
         Ok(success)
     }
@@ -412,7 +419,7 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
                 // the commissioner can issue `AddTrustedRootCertificate` and
                 // friends without first sending `ArmFailSafe` itself. Mirrors
                 // `CHIP_DEVICE_CONFIG_FAILSAFE_EXPIRY_LENGTH_SEC` (60s default).
-                exchange.with_state(self.matter, |state| {
+                let armed = exchange.with_state(self.matter, |state| {
                     if !state.failsafe.is_armed() {
                         let session_mode = SessionMode::Pase { fab_idx: 0 };
                         state.failsafe.arm_over(
@@ -426,7 +433,17 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
                     }
 
                     Ok(())
-                })?;
+                });
+
+                if armed.is_err() {
+                    // With the `send-sync` feature, the link of the handshake can be
+                    // lost while the session is still reserved, and so is not removed
+                    // with the others of that link
+                    self.matter
+                        .with_sc_state(|state| state.sessions.remove(session_id));
+                    exchange.transport().notify_session_removed();
+                }
+                armed?;
 
                 exchange.transport().notify_timeouts_changed();
 
@@ -450,12 +467,17 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
     /// - `Ok(true)` if the session timeout was updated successfully
     /// - `Ok(false)` if the session timeout could not be updated
     ///   (e.g. another session is in progress, there is no active PASE session establishment, or the session has expired)
+    /// - `Err(Error)` if the handshake cannot go on. Never for a new one that is refused because of another one:
+    ///   whether the peer gets to know that or not, it is not a failed attempt
     async fn update_session_timeout(
         &mut self,
         exchange: &mut Exchange<'_>,
         new: bool,
     ) -> Result<bool, Error> {
-        let status = exchange.with_state(self.matter, |state| {
+        // Not `exchange.with_state`, which fails once the session of the exchange is
+        // gone: a handshake refused because of another one must be told from a failed
+        // one then too
+        let status = self.matter.with_sc_state(|state| {
             if state
                 .pase
                 .session_timeout
@@ -469,24 +491,28 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
             if let Some(sd) = state.pase.session_timeout.as_mut() {
                 if sd.exch_id != exchange.id() {
                     debug!("Another PAKE session in progress");
-                    Ok(Some(SCStatusCodes::Busy))
+                    Some(SCStatusCodes::Busy)
                 } else {
                     state.pase.session_timeout = Some(super::SessionEstTimeout::new(exchange.id()));
 
-                    Ok(None)
+                    None
                 }
             } else if new {
                 state.pase.session_timeout = Some(super::SessionEstTimeout::new(exchange.id()));
 
-                Ok(None)
+                None
             } else {
                 warn!("PAKE session not found or expired");
-                Ok(Some(SCStatusCodes::InvalidParameter))
+                Some(SCStatusCodes::InvalidParameter)
             }
-        })?;
+        });
 
         if let Some(status) = status {
-            complete_with_status(exchange, status, &[]).await?;
+            let sent = complete_with_status(exchange, status, &[]).await;
+
+            if !new {
+                sent?;
+            }
 
             Ok(false)
         } else {
@@ -495,10 +521,8 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
     }
 
     /// Clear the PASE session timeout tracker
-    fn clear_session_timeout(&mut self, exchange: &Exchange) -> Result<(), Error> {
-        exchange.with_state(self.matter, |state| {
-            state.pase.session_timeout = None;
-            Ok(())
-        })
+    fn clear_session_timeout(&mut self, exchange: &Exchange) {
+        self.matter
+            .with_sc_state(|state| state.pase.end_handshake(exchange.id()));
     }
 }
