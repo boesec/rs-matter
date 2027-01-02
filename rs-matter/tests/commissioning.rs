@@ -348,7 +348,7 @@ async fn run_controller_flow<C: Crypto, D: Crypto>(
 
     info!("=== Phase 2: Commissioner — commission() (incl. PASE) + complete_via_case() ===");
     let (controller_fab_idx, device_node_id) =
-        test_commission(matter, crypto, peer_addr, None, None, use_tcp).await?;
+        test_commission(matter, crypto, peer_addr, None, use_tcp).await?;
 
     // Cherry on top: after `CommissioningComplete` the device has
     // committed our fabric, torn down PASE, and the only authenticated
@@ -369,7 +369,7 @@ async fn run_controller_flow<C: Crypto, D: Crypto>(
     device_matter.with_state(|state| state.sessions.remove_where(|_| true));
     device_matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, device_crypto, &())?;
 
-    test_commission(matter, crypto, peer_addr, None, None, use_tcp).await?;
+    test_commission(matter, crypto, peer_addr, None, use_tcp).await?;
 
     info!("=== Phase 6: a stale CASE session to the node ID being assigned is dropped ===");
     test_stale_case_is_dropped(
@@ -403,7 +403,7 @@ async fn run_controller_flow<C: Crypto, D: Crypto>(
     )
     .await?;
 
-    info!("=== Phase 9: the PASE session is closed after AddNOC, and CASE completes ===");
+    info!("=== Phase 9: the PASE session is closed after AddNOC, and the device rolls back ===");
     test_pase_closed_after_add_noc(
         matter,
         crypto,
@@ -445,7 +445,6 @@ async fn test_commission<C: Crypto>(
     crypto: &C,
     peer_addr: Address,
     pase_session_id: Option<u32>,
-    close_pase_of: Option<&Matter<'_>>,
     use_tcp: bool,
 ) -> Result<(core::num::NonZeroU8, u64), Error> {
     // ---- Offline CA chain: RCAC then ICAC; RCAC priv discarded ----
@@ -488,7 +487,6 @@ async fn test_commission<C: Crypto>(
         &mut commissioner,
         peer_addr,
         pase_session_id,
-        close_pase_of,
         use_tcp,
     )
     .await?;
@@ -553,7 +551,7 @@ async fn test_stale_case_is_dropped<C: Crypto, D: Crypto>(
         &mut commissioner_buf,
     )
     .with_transport(transport(use_tcp));
-    let first = run_commissioner(matter, &mut commissioner, peer_addr, None, None, use_tcp).await?;
+    let first = run_commissioner(matter, &mut commissioner, peer_addr, None, use_tcp).await?;
 
     // Factory-reset the device without a word to the controller, whose CASE
     // session to it is now stale.
@@ -572,47 +570,14 @@ async fn test_stale_case_is_dropped<C: Crypto, D: Crypto>(
     )
     .with_transport(transport(use_tcp))
     .with_case_attempts(1);
-    run_commissioner(matter, &mut commissioner, peer_addr, None, None, use_tcp).await?;
+    run_commissioner(matter, &mut commissioner, peer_addr, None, use_tcp).await?;
 
     Ok(())
 }
 
-/// Send a `CloseSession` over the PASE session `pase_session_id`, and check that the device
-/// drops that session but keeps what the commissioner added.
-async fn close_pase(
-    matter: &Matter<'_>,
-    device_matter: &Matter<'_>,
-    pase_session_id: u32,
-) -> Result<(), Error> {
-    let mut exchange =
-        Exchange::initiate_for_session(matter.transport(), test_only_crypto(), pase_session_id)?;
-    complete_with_status(&mut exchange, SCStatusCodes::CloseSession, &[]).await?;
-
-    let has_pase = || {
-        device_matter.with_state(|state| {
-            state
-                .sessions
-                .iter()
-                .any(|sess| matches!(sess.get_session_mode(), SessionMode::Pase { .. }))
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while has_pase() {
-        assert!(
-            Instant::now() < deadline,
-            "the device kept the PASE session"
-        );
-        Timer::after(Duration::from_millis(10)).await;
-    }
-    Timer::after(Duration::from_millis(100)).await;
-
-    assert!(device_matter.with_state(|state| state.failsafe.is_armed()));
-
-    Ok(())
-}
-
-/// A commissioner may close the PASE session once it has added its NOC: the commissioning
-/// is completed over CASE.
+/// A `CloseSession` for the PASE session ends the fail-safe also after `AddNOC`: the device
+/// takes the fabric back, and the next commissioner gets through at once, in the same
+/// commissioning window.
 async fn test_pase_closed_after_add_noc<C: Crypto, D: Crypto>(
     matter: &Matter<'_>,
     crypto: &C,
@@ -621,20 +586,68 @@ async fn test_pase_closed_after_add_noc<C: Crypto, D: Crypto>(
     peer_addr: Address,
     use_tcp: bool,
 ) -> Result<(), Error> {
+    let mut rcac_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
+    let mut rcac_gen = RcacGenerator::new(&mut rcac_buf);
+    let (rcac_priv, rcac) = rcac_gen.generate(crypto, FABRIC_ID, VALID_FOREVER)?;
+
+    let mut icac_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
+    let mut icac_gen = IcacGenerator::new(&mut icac_buf);
+    let (icac_priv, icac) =
+        icac_gen.generate(crypto, rcac_priv.reference(), rcac, VALID_FOREVER)?;
+    drop(rcac_priv);
+
+    let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
+    let mut noc_generator = NocGenerator::create(icac_priv.reference(), rcac, icac, &mut noc_buf)?;
+    let controller_fab_idx =
+        install_controller_fabric(matter, crypto, &mut noc_generator, rcac, icac)?;
+
     device_matter.with_state(|state| state.sessions.remove_where(|_| true));
     device_matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, device_crypto, &())?;
+    let fabrics = || device_matter.with_state(|state| state.fabrics.iter().count());
+    let before = fabrics();
 
-    test_commission(
+    let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
+    let mut commissioner = Commissioner::new(
         matter,
         crypto,
-        peer_addr,
-        None,
-        Some(device_matter),
-        use_tcp,
+        controller_fab_idx,
+        &mut noc_generator,
+        &mut commissioner_buf,
     )
-    .await?;
+    .with_transport(transport(use_tcp));
+    let opts = CommissionOptions {
+        allow_test_attestation: true,
+        ..CommissionOptions::default()
+    };
+    let added = commissioner
+        .commission(
+            peer_addr,
+            TEST_PASSCODE,
+            &opts,
+            DEVICE_NODE_ID,
+            VALID_FOREVER,
+            &(),
+        )
+        .await?;
+    assert_eq!(fabrics(), before + 1);
 
-    assert!(!device_matter.with_state(|state| state.failsafe.is_armed()));
+    let mut exchange = Exchange::initiate_for_session(
+        matter.transport(),
+        test_only_crypto(),
+        added.pase_session_id,
+    )?;
+    complete_with_status(&mut exchange, SCStatusCodes::CloseSession, &[]).await?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while device_matter.with_state(|state| state.failsafe.is_armed()) {
+        assert!(Instant::now() < deadline, "the fail-safe did not end");
+        Timer::after(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fabrics(), before);
+
+    // The next one, in the window that is still open.
+    run_commissioner(matter, &mut commissioner, peer_addr, None, use_tcp).await?;
+    assert_eq!(fabrics(), before + 1);
 
     Ok(())
 }
@@ -657,15 +670,7 @@ async fn test_open_pase_is_reused<C: Crypto, D: Crypto>(
     let pase_session_id =
         Exchange::establish_pase(matter, crypto, peer_addr, TEST_PASSCODE).await?;
 
-    test_commission(
-        matter,
-        crypto,
-        peer_addr,
-        Some(pase_session_id),
-        None,
-        use_tcp,
-    )
-    .await?;
+    test_commission(matter, crypto, peer_addr, Some(pase_session_id), use_tcp).await?;
 
     Ok(())
 }
@@ -800,7 +805,6 @@ async fn run_commissioner<C: Crypto>(
     commissioner: &mut Commissioner<'_, '_, C>,
     peer_addr: Address,
     pase_session_id: Option<u32>,
-    close_pase_of: Option<&Matter<'_>>,
     use_tcp: bool,
 ) -> Result<CommissionResult, Error> {
     let opts = CommissionOptions {
@@ -845,11 +849,6 @@ async fn run_commissioner<C: Crypto>(
         })
     };
     assert!(pase_open(), "phase 1 closed the PASE session");
-
-    // A commissioner that closes the PASE session after `AddNOC` still goes on with CASE.
-    if let Some(device_matter) = close_pase_of {
-        close_pase(matter, device_matter, result.pase_session_id).await?;
-    }
 
     // Phase 2 — operational discovery, then CASE against the device's
     // operational identity, then CommissioningComplete on the new session.

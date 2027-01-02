@@ -599,9 +599,9 @@ impl FailSafe {
     /// Let the fail-safe expire now, because the commissioner closed the PASE
     /// session with the unique id `session`.
     ///
-    /// This is so if the fail-safe was last armed over that session, and the
-    /// commissioner has not added its NOC yet: after `AddNOC` it may go on with
-    /// CASE, and the fail-safe stays.
+    /// This is so if the fail-safe was last armed over that session, at any stage,
+    /// also after `AddNOC` (Matter Core specification, section 5.5). A fail-safe
+    /// re-armed over CASE since then stays.
     ///
     /// Return whether the fail-safe expires now. The rollback is left to the
     /// next [`Self::check_failsafe_timeout`], as for any other expiry.
@@ -610,7 +610,7 @@ impl FailSafe {
             return false;
         };
 
-        if ctx.armed_by != Some(session) || ctx.flags.contains(NocFlags::ADD_NOC_RECVD) {
+        if ctx.armed_by != Some(session) {
             return false;
         }
 
@@ -2730,19 +2730,45 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_session_leaves_the_fail_safe_after_the_noc() {
+    fn a_closed_session_ends_the_fail_safe_after_the_noc() {
         let crypto = test_only_crypto();
 
-        for link in [Some(LINK), None] {
+        // Neither a link nor a way over a network holds it up
+        for (link, connect) in [(Some(LINK), false), (Some(LINK), true), (None, true)] {
             let mut fabrics = Fabrics::new();
             let mut fs = armed_over(link, &pase(0));
             let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
+            if connect {
+                fs.connect_started();
+            }
 
-            assert!(!fs.end_with_session(SESSION));
-            assert_eq!(expired(&mut fs, &mut fabrics), None);
-            assert!(fs.is_armed());
-            assert!(fabrics.get(fab_idx).is_some());
+            assert!(fs.end_with_session(SESSION));
+            assert_eq!(
+                expired(&mut fs, &mut fabrics),
+                Some(Expiry {
+                    removed_fabric: Some(fab_idx)
+                })
+            );
+            assert!(!fs.is_armed());
+            assert!(fabrics.get(fab_idx).is_none());
         }
+    }
+
+    #[test]
+    fn a_closed_session_leaves_a_fail_safe_re_armed_over_case() {
+        let crypto = test_only_crypto();
+
+        let mut fabrics = Fabrics::new();
+        let mut fs = armed_over(None, &pase(0));
+        let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
+        fs.arm_over(NEXT_SESSION, None, 60, 7, &case(fab_idx.get()), false)
+            .unwrap();
+
+        assert!(!fs.end_with_session(SESSION));
+        assert!(!fs.end_with_session(NEXT_SESSION));
+        assert_eq!(expired(&mut fs, &mut fabrics), None);
+        assert!(fs.is_armed());
+        assert!(fabrics.get(fab_idx).is_some());
     }
 
     #[test]
