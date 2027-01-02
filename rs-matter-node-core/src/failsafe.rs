@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2022-2026 Project CHIP Authors
+ *    Copyright (c) 2022-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -170,6 +170,9 @@ bitflags! {
     }
 }
 
+/// What a BLE link is told apart by: the address of its peer, `BtAddr`.
+pub type LinkId = [u8; 6];
+
 #[derive(PartialEq)]
 pub struct ArmedCtx {
     armed_at: Instant,
@@ -179,6 +182,11 @@ pub struct ArmedCtx {
     cumulative_expires_at: Instant,
     fab_idx: u8,
     flags: NocFlags,
+    /// The BLE link of the PASE session that armed the context last; `None` if
+    /// it was armed over CASE or over the network.
+    armed_over: Option<LinkId>,
+    /// Whether the node was told to connect to a network in this context
+    connect_requested: bool,
 }
 
 impl ArmedCtx {
@@ -192,6 +200,8 @@ impl ArmedCtx {
                 .saturating_add(Duration::from_secs(max_cumulative_secs as u64)),
             fab_idx,
             flags,
+            armed_over: None,
+            connect_requested: false,
         }
     }
 
@@ -452,6 +462,7 @@ impl FailSafe {
         if timeout_secs > 0 {
             ctx.armed_at = Instant::now();
             ctx.timeout_secs = timeout_secs;
+            ctx.armed_over = None;
             self.breadcrumb = breadcrumb;
         } else {
             // As per the spec, when timeout seconds is 0, we have to actually disarm
@@ -460,6 +471,66 @@ impl FailSafe {
         }
 
         Ok(())
+    }
+
+    /// Like [`Self::arm`], for a session over the BLE link `link`; `None` for one
+    /// over the network.
+    ///
+    /// A fail-safe armed over PASE on a BLE link can end with that link, see
+    /// [`Self::end_with_link`].
+    pub fn arm_over(
+        &mut self,
+        link: Option<LinkId>,
+        timeout_secs: u16,
+        breadcrumb: u64,
+        session_mode: &SessionMode,
+        comm_window_open: bool,
+    ) -> Result<(), FailSafeError> {
+        self.arm(timeout_secs, breadcrumb, session_mode, comm_window_open)?;
+
+        if let State::Armed(ctx) = &mut self.state {
+            ctx.armed_over = link.filter(|_| matches!(session_mode, SessionMode::Pase { .. }));
+        }
+
+        Ok(())
+    }
+
+    /// Note that the node is told to connect to a network, so that the
+    /// commissioner can go on over that network once it has added its NOC.
+    pub fn set_connect_requested(&mut self) {
+        if let State::Armed(ctx) = &mut self.state {
+            ctx.connect_requested = true;
+        }
+    }
+
+    /// Let the fail-safe expire now, because the BLE link `link` is
+    /// gone for good and the commissioner behind it cannot go on.
+    ///
+    /// This is so if the fail-safe was last armed over PASE on that link,
+    /// unless the commissioner has added its NOC and the node either has a
+    /// network (`has_network`) or was told to connect to one: then the
+    /// commissioner goes on with CASE over that network, and may have closed the
+    /// link on purpose.
+    ///
+    /// Return whether the fail-safe expires now. The rollback is left to the
+    /// next [`Self::check_failsafe_timeout`], as for any other expiry.
+    pub fn end_with_link(&mut self, link: LinkId, has_network: bool) -> bool {
+        let State::Armed(ctx) = &mut self.state else {
+            return false;
+        };
+
+        if ctx.armed_over != Some(link) {
+            return false;
+        }
+
+        if ctx.flags.contains(NocFlags::ADD_NOC_RECVD) && (has_network || ctx.connect_requested) {
+            return false;
+        }
+
+        // Unlike the armed timeout, this one is not moved by a re-arm
+        ctx.cumulative_expires_at = Instant::now();
+
+        true
     }
 
     pub fn disarm<'a>(
@@ -1148,7 +1219,8 @@ mod tests {
     use crate::utils::epoch::UtcTime;
 
     use super::{
-        Expiry, FailSafe, FailSafeError, FailSafeErrorCode, NocFlags, DEFAULT_FAILSAFE_EXPIRY_SECS,
+        Expiry, FailSafe, FailSafeError, FailSafeErrorCode, LinkId, NocFlags,
+        DEFAULT_FAILSAFE_EXPIRY_SECS,
     };
 
     fn pase(fab_idx: u8) -> SessionMode {
@@ -2444,6 +2516,133 @@ mod tests {
         assert!(fs.pending_add_noc().is_none());
         assert_eq!(mdns, 1);
         assert_eq!(changes, expected_expiry_changes());
+    }
+
+    /// A BLE link of a commissioner.
+    const LINK: LinkId = [6, 0, 0, 0, 0, 1];
+    /// The one after it.
+    const NEXT_LINK: LinkId = [6, 0, 0, 0, 0, 2];
+
+    /// Arm a fresh fail-safe over `session_mode` on `link`.
+    fn armed_over(link: Option<LinkId>, session_mode: &SessionMode) -> FailSafe {
+        let mut fs = FailSafe::new();
+        fs.arm_over(link, 60, 7, session_mode, false).unwrap();
+        fs
+    }
+
+    /// Whether the timeout check finds `fs` expired.
+    fn expired(fs: &mut FailSafe, fabrics: &mut Fabrics) -> Option<Expiry> {
+        fs.check_failsafe_timeout(
+            fabrics,
+            || {},
+            MemKv::new(MemKvBlobStore::default()),
+            || {},
+            |_, _| {},
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_lost_link_ends_the_fail_safe_before_the_noc() {
+        // Neither a network nor a request to connect to one helps without a NOC
+        for (has_network, connect) in [(false, false), (true, false), (false, true)] {
+            let mut fabrics = Fabrics::new();
+            let mut fs = armed_over(Some(LINK), &pase(0));
+            if connect {
+                fs.set_connect_requested();
+            }
+
+            assert_eq!(expired(&mut fs, &mut fabrics), None);
+            assert!(fs.end_with_link(LINK, has_network));
+
+            // Not even a re-arm that comes in between holds it up
+            fs.arm_over(Some(LINK), 60, 8, &pase(0), false).unwrap();
+
+            assert_eq!(
+                expired(&mut fs, &mut fabrics),
+                Some(Expiry {
+                    removed_fabric: None
+                })
+            );
+            assert!(!fs.is_armed());
+            assert_eq!(fs.breadcrumb(), 0);
+
+            // The next one is armed for its whole time
+            fs.arm_over(Some(NEXT_LINK), 60, 1, &pase(0), false)
+                .unwrap();
+            assert!(!fs.end_with_link(LINK, has_network));
+            assert_eq!(expired(&mut fs, &mut fabrics), None);
+            assert!(fs.is_armed());
+        }
+    }
+
+    #[test]
+    fn a_lost_link_after_the_noc_ends_the_fail_safe_only_without_a_network() {
+        let crypto = test_only_crypto();
+
+        for (has_network, connect) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut fabrics = Fabrics::new();
+            let mut fs = armed_over(Some(LINK), &pase(0));
+            let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
+            if connect {
+                fs.set_connect_requested();
+            }
+
+            // `arm_over` again keeps what the context knows
+            fs.arm_over(Some(LINK), 60, 7, &pase(fab_idx.get()), false)
+                .unwrap();
+
+            let ends = !has_network && !connect;
+            assert_eq!(
+                fs.end_with_link(LINK, has_network),
+                ends,
+                "network {has_network}, connect {connect}"
+            );
+            assert_eq!(
+                expired(&mut fs, &mut fabrics),
+                ends.then_some(Expiry {
+                    removed_fabric: Some(fab_idx)
+                })
+            );
+            assert_eq!(fs.is_armed(), !ends);
+            assert_eq!(fabrics.get(fab_idx).is_some(), !ends);
+            assert_eq!(fs.breadcrumb(), if ends { 0 } else { 7 });
+        }
+    }
+
+    #[test]
+    fn a_lost_link_leaves_the_fail_safe_of_others() {
+        let mut fabrics = Fabrics::new();
+
+        // Armed over CASE, over PASE on the network, over another link
+        for (link, mode) in [
+            (Some(LINK), case(1)),
+            (None, case(1)),
+            (None, pase(0)),
+            (Some(NEXT_LINK), pase(0)),
+        ] {
+            let mut fs = armed_over(link, &mode);
+            assert!(!fs.end_with_link(LINK, false), "{link:?} {mode:?}");
+            assert_eq!(expired(&mut fs, &mut fabrics), None);
+            assert!(fs.is_armed());
+        }
+
+        // Armed over the link first, and then by somebody else
+        for (link, mode) in [(None, pase(0)), (Some(NEXT_LINK), pase(0))] {
+            let mut fs = armed_over(Some(LINK), &pase(0));
+            fs.arm_over(link, 60, 7, &mode, false).unwrap();
+            assert!(!fs.end_with_link(LINK, false), "{link:?} {mode:?}");
+        }
+
+        // ... or taken on over CASE, after `AddNOC`
+        let crypto = test_only_crypto();
+        let mut fs = armed_over(Some(LINK), &pase(0));
+        let (_, fab_idx) = add_noc_flow(&crypto, &mut fs, &mut fabrics, 0xfab, 0x1234);
+        fs.arm_over(None, 60, 7, &case(fab_idx.get()), false)
+            .unwrap();
+        assert!(!fs.end_with_link(LINK, false));
+
+        assert!(!FailSafe::new().end_with_link(LINK, false));
     }
 
     /// The validity period does not count.

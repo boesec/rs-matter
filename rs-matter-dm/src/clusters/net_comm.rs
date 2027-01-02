@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -1653,6 +1653,10 @@ where
         };
 
         if matches!(status, NetworkCommissioningStatusEnum::Success) {
+            // From here on, the commissioner may go on over the network
+            self.matter
+                .with_state(|state| state.failsafe.set_connect_requested());
+
             self.apply_enabled()?;
 
             (status, err_code, _) = NetworkCommissioningStatusEnum::map_ctl(

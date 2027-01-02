@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -66,7 +66,7 @@ use crate::sc::case::ResumableSessions;
 use crate::sc::pase::spake2p::SPAKE2P_VERIFIER_SALT_ZEROED;
 use crate::sc::pase::{CommWindowState, Pase};
 use crate::sc::{ScHost, ScState};
-use crate::transport::network::MatterLocalService;
+use crate::transport::network::{Address, BtAddr, MatterLocalService};
 use crate::transport::network::{NetworkMulticast, NetworkReceive, NetworkSend};
 use crate::transport::session::Sessions;
 use crate::transport::{
@@ -911,6 +911,57 @@ impl<'a> Matter<'a> {
                 boot_reason: &mut state.boot_reason,
             })
         })
+    }
+
+    /// Take note that the BLE connection to the peer at `addr` is gone for good.
+    ///
+    /// The address stands for the connection: the secure sessions with that peer
+    /// are removed. If the fail-safe was armed over PASE on that connection and its
+    /// commissioner has no way to go on, the fail-safe expires now rather than at
+    /// the end of its time, so that the next commissioner can start at once (see
+    /// [`FailSafe::end_with_link`]). `has_network` tells whether the node can be
+    /// reached over a network.
+    ///
+    /// The rollback and its notifications are those of any expiry, and are run by
+    /// the Interaction Model.
+    ///
+    /// For a BLE driver that gives every connection an address of its own. With
+    /// the addresses of the peers, the late word of an old connection would be
+    /// taken for the end of a new one of the same peer.
+    pub fn link_lost(&self, addr: BtAddr, has_network: bool) {
+        let (removed, ended) = self.with_state(|state| {
+            // Not the unsecured sessions: a PASE handshake that breaks off counts
+            // as a failed attempt once the node gives it up, and needs its
+            // session for that
+            let removed = state.sessions.remove_where(|sess| {
+                sess.is_encrypted() && sess.get_peer_addr() == Address::Btp(addr)
+            });
+
+            // Another session that the commands of the fail-safe are accepted
+            // from: somebody can still go on
+            let other = state.sessions.iter().any(|sess| {
+                !sess.is_reserved()
+                    && !sess.is_expired()
+                    && state.failsafe.check_armed(sess.get_session_mode()).is_ok()
+            });
+
+            let ended = !other && state.failsafe.end_with_link(addr.0, has_network);
+
+            (removed, ended)
+        });
+
+        if removed > 0 {
+            self.transport().notify_session_removed();
+        }
+
+        if ended {
+            info!(
+                "The link to the commissioner at {} is gone, ending its fail-safe",
+                addr
+            );
+
+            self.transport().notify_timeouts_changed();
+        }
     }
 
     /// Return the Groupcast testing-mode bridge.

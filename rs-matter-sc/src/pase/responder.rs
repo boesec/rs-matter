@@ -1,6 +1,6 @@
 /*
  *
- *    Copyright (c) 2026 Project CHIP Authors
+ *    Copyright (c) 2026-2027 Project CHIP Authors
  *
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -414,7 +414,8 @@ impl<'a, M: ScHost, C: Crypto, N: AttrChangeNotifier> PaseResponder<'a, M, C, N>
                 exchange.with_state(self.matter, |state| {
                     if !state.failsafe.is_armed() {
                         let session_mode = SessionMode::Pase { fab_idx: 0 };
-                        state.failsafe.arm(
+                        state.failsafe.arm_over(
+                            peer_addr.btp().map(|addr| addr.0),
                             crate::failsafe::DEFAULT_FAILSAFE_EXPIRY_SECS,
                             0,
                             &session_mode,
